@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -11,6 +12,7 @@
 #include <libgen.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -139,8 +141,33 @@ static bool nvLoadSpirvDiskCache(const std::string &path, std::vector<uint32_t> 
     return true;
 }
 
+static void nvCleanupStaleTmpFiles(const std::string &dir) {
+    if (dir.empty()) return;
+    DIR *dp = opendir(dir.c_str());
+    if (!dp) return;
+    const time_t now = std::time(nullptr);
+    while (struct dirent *de = readdir(dp)) {
+        const char *n = de->d_name;
+        const char *marker = std::strstr(n, ".tmp.");
+        if (!marker) continue;
+        const char *pidStr = marker + 5;
+        char *endPtr = nullptr;
+        long pidVal = std::strtol(pidStr, &endPtr, 10);
+        const bool deadPid = (endPtr != pidStr && pidVal > 0 &&
+                              kill(static_cast<pid_t>(pidVal), 0) != 0 && errno == ESRCH);
+        std::string full = dir + "/" + n;
+        struct stat st {};
+        if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (deadPid || (now > st.st_mtime + 60)) {
+            (void)unlink(full.c_str());
+        }
+    }
+    closedir(dp);
+}
+
 static void nvPruneSpirvDiskCache(const std::string &dir) {
     if (dir.empty()) return;
+    nvCleanupStaleTmpFiles(dir);
     DIR *dp = opendir(dir.c_str());
     if (!dp) return;
     struct Entry {
@@ -1391,7 +1418,8 @@ void NvMtlCommandBuffer::encodeBlitTextureToBuffer(const std::shared_ptr<NvMtlTe
                                                     uint32_t width,
                                                     uint32_t height,
                                                     uint32_t mipLevel,
-                                                    uint32_t arrayLayer) {
+                                                    uint32_t arrayLayer,
+                                                    uint32_t dstRowLengthPixels) {
     if (!dev_ || !srcTex || !dstBuf || cmdBuf_ == VK_NULL_HANDLE) return;
     if (dstBuf != srcTex->ioStaging()) {
         srcTex->syncFromIOSurfaceIfNeeded(*this);
@@ -1408,7 +1436,7 @@ void NvMtlCommandBuffer::encodeBlitTextureToBuffer(const std::shared_ptr<NvMtlTe
     uint32_t mipH = std::max<uint32_t>(1U, srcTex->height() >> mipLevel);
     uint32_t w = width ? width : mipW;
     uint32_t h = height ? height : mipH;
-    uint32_t rowPixels = mipW;
+    uint32_t rowPixels = (dstRowLengthPixels > 0U) ? dstRowLengthPixels : mipW;
     if (dstBuf == srcTex->ioStaging() && srcTex->ioRowBytes() > 0U && mipLevel == 0U) {
         uint32_t bpp = vkFormatBytesPerPixel(srcTex->vkFormat());
         if (bpp > 0U && (srcTex->ioRowBytes() % bpp) == 0U) {
@@ -1809,7 +1837,9 @@ void NvMtlDevice::savePipelineCache() {
         }
         (void)mkdir(dir.c_str(), 0755);
     }
-    std::string tmpPath = pipelineCachePath_ + ".tmp." + std::to_string(getpid());
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    std::string tmpPath = pipelineCachePath_ + ".tmp." + std::to_string(getpid()) + "." + std::to_string(tid);
     {
         std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
         if (!ofs.good()) return;
@@ -1821,7 +1851,9 @@ void NvMtlDevice::savePipelineCache() {
     }
     if (rename(tmpPath.c_str(), pipelineCachePath_.c_str()) != 0) {
         unlink(tmpPath.c_str());
+        return;
     }
+    nvCleanupStaleTmpFiles(dir);
 }
 
 struct LazyCacheSaveCtx {

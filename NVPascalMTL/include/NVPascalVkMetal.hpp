@@ -497,7 +497,8 @@ public:
                                    uint32_t width = 0,
                                    uint32_t height = 0,
                                    uint32_t mipLevel = 0,
-                                   uint32_t arrayLayer = 0);
+                                   uint32_t arrayLayer = 0,
+                                   uint32_t dstRowLengthPixels = 0);
 
     void encodeBlitBufferToTexture(const std::shared_ptr<NvMtlBuffer> &srcBuf,
                                    size_t srcOffset,

@@ -689,7 +689,8 @@ static VkImageViewType toVkImageViewType(MTLTextureType t) {
     cb->encodeBlitTextureToBuffer(_tex, staging, 0,
                                   static_cast<uint32_t>(region.origin.x), static_cast<uint32_t>(region.origin.y),
                                   static_cast<uint32_t>(region.size.width), static_cast<uint32_t>(region.size.height),
-                                  static_cast<uint32_t>(level), static_cast<uint32_t>(slice));
+                                  static_cast<uint32_t>(level), static_cast<uint32_t>(slice),
+                                  static_cast<uint32_t>(region.size.width));
     if (cb->commitAndWait() && staging->contents()) {
         const uint8_t *src = static_cast<const uint8_t *>(staging->contents());
         for (NSUInteger y = 0; y < region.size.height; ++y) {
@@ -1771,12 +1772,17 @@ static std::vector<NvAirFuncConstValue> extractFuncConstants(MTLFunctionConstant
       destinationOffset:(NSUInteger)dstOffset
  destinationBytesPerRow:(NSUInteger)bytesPerRow
 destinationBytesPerImage:(NSUInteger)bytesPerImage {
-    (void)slice; (void)level; (void)bytesPerRow; (void)bytesPerImage;
+    (void)bytesPerImage;
     if (_cb && src && dst) {
+        size_t bpp = bytesPerPixelForMtlFormat([src pixelFormat]);
+        uint32_t rowPx = (bpp && bytesPerRow >= size.width * bpp)
+                             ? static_cast<uint32_t>(bytesPerRow / bpp)
+                             : static_cast<uint32_t>(size.width);
         _cb->encodeBlitTextureToBuffer([src backend], [dst backend], dstOffset,
                                        static_cast<uint32_t>(origin.x), static_cast<uint32_t>(origin.y),
                                        static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height),
-                                       static_cast<uint32_t>(level), static_cast<uint32_t>(slice));
+                                       static_cast<uint32_t>(level), static_cast<uint32_t>(slice),
+                                       rowPx);
     }
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
