@@ -2774,12 +2774,202 @@ static VkFormat toVkAnyPixelFormat(MTLPixelFormat fmt) {
 - (id<MTLLibrary>)newLibraryWithCIFilters:(NSArray *)filters
                   imageFilterFunctionInfo:(const void *)info
                                     error:(NSError **)error {
-    (void)filters; (void)info;
-    if (error) {
-        *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
-                                 userInfo:@{NSLocalizedDescriptionKey: @"CIFilter libraries not yet supported"}];
+    (void)info;
+    if (!filters || filters.count == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Empty CIFilter function list"}];
+        }
+        return nil;
     }
-    return nil;
+
+    // Check that all elements are NVMTLFunction with valid bitcode.
+    for (id obj in filters) {
+        if (![obj isKindOfClass:[NVMTLFunction class]]) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Non-NVMTLFunction passed to CIFilter library builder"}];
+            }
+            return nil;
+        }
+        NVMTLFunction *f = (NVMTLFunction *)obj;
+        if (![f backend] || [f backend]->bitcode().empty()) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing bitcode for CIFilter function %@", f.name ?: @"(null)"]}];
+            }
+            return nil;
+        }
+    }
+
+    // Lower CoreImage's linear fused visible-function pipeline (from
+    // newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:)
+    // into an NvAirStitchGraphSpec matching CoreImage's buffer-0 ABI:
+    //   buf0 + 0  : float4 outputRect
+    //   buf0 + 16 : float4x4 transform (64 B)
+    //   buf0 + 80 : sequential 16-byte uniform params for generator/filter nodes
+    NvAirStitchGraphSpec spec;
+    spec.outputFnName             = "ci_iff_kernel";
+    spec.outputStage              = NvAirStage::Compute;
+    spec.preserveResourceBindings = true;
+
+    uint32_t dcNodeIdx        = UINT32_MAX;
+    uint32_t lastColorNodeIdx = UINT32_MAX;
+    uint32_t uniformOff       = 80U;
+
+    for (NVMTLFunction *mtlFn in filters) {
+        NSString *fnName = mtlFn.name;
+        if (!fnName) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Unnamed CIFilter function"}];
+            }
+            return nil;
+        }
+
+        NvAirStitchNodeSpec ns;
+        ns.fnName  = [fnName UTF8String];
+        ns.bitcode = [mtlFn backend]->bitcode();
+
+        if ([fnName isEqualToString:@"_ci_early_out"]) {
+            ns.args.emplace_back(NvAirStitchArgKind::ThreadPosInGrid, 0U);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, 16U, true);
+            uint32_t condIdx = static_cast<uint32_t>(spec.nodes.size());
+            spec.nodes.push_back(std::move(ns));
+
+            NvAirStitchNodeSpec er;
+            er.isEarlyReturn = true;
+            er.condNodeIndex = condIdx;
+            spec.nodes.push_back(std::move(er));
+            continue;
+        } else if ([fnName isEqualToString:@"_ci_init_destcoord"]) {
+            ns.args.emplace_back(NvAirStitchArgKind::ThreadPosInGrid, 0U);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, 0U, true);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, 16U, true);
+            dcNodeIdx = static_cast<uint32_t>(spec.nodes.size());
+            spec.nodes.push_back(std::move(ns));
+            continue;
+        } else if ([fnName isEqualToString:@"_ci_fill"]) {
+            if (dcNodeIdx == UINT32_MAX) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                             userInfo:@{NSLocalizedDescriptionKey: @"_ci_fill before _ci_init_destcoord"}];
+                }
+                return nil;
+            }
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, uniformOff, true);
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, dcNodeIdx);
+            uniformOff += 16U;
+            lastColorNodeIdx = static_cast<uint32_t>(spec.nodes.size());
+            spec.nodes.push_back(std::move(ns));
+            continue;
+        } else if ([fnName isEqualToString:@"_ci_colormatrixdiag"]) {
+            if (lastColorNodeIdx == UINT32_MAX || dcNodeIdx == UINT32_MAX) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                             userInfo:@{NSLocalizedDescriptionKey: @"_ci_colormatrixdiag missing input nodes"}];
+                }
+                return nil;
+            }
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, lastColorNodeIdx);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, uniformOff, true);
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, dcNodeIdx);
+            uniformOff += 16U;
+            lastColorNodeIdx = static_cast<uint32_t>(spec.nodes.size());
+            spec.nodes.push_back(std::move(ns));
+            continue;
+        } else if ([fnName isEqualToString:@"_ci_colormatrix3x4"]) {
+            if (lastColorNodeIdx == UINT32_MAX || dcNodeIdx == UINT32_MAX) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                             userInfo:@{NSLocalizedDescriptionKey: @"_ci_colormatrix3x4 missing input nodes"}];
+                }
+                return nil;
+            }
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, lastColorNodeIdx);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, uniformOff, true);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, uniformOff + 16U, true);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, uniformOff + 32U, true);
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, dcNodeIdx);
+            uniformOff += 48U;
+            lastColorNodeIdx = static_cast<uint32_t>(spec.nodes.size());
+            spec.nodes.push_back(std::move(ns));
+            continue;
+        } else if ([fnName isEqualToString:@"_ci_lin_to_srgb"] ||
+                   [fnName isEqualToString:@"_ci_srgb_to_lin"] ||
+                   [fnName isEqualToString:@"_ci_clamp_to_alpha"] ||
+                   [fnName isEqualToString:@"_ci_premul"] ||
+                   [fnName isEqualToString:@"_ci_unpremul"] ||
+                   [fnName isEqualToString:@"_ci_aaaa"] ||
+                   [fnName isEqualToString:@"_ci_rrrr"] ||
+                   [fnName isEqualToString:@"_ci_000r"] ||
+                   [fnName isEqualToString:@"_ci_rrr1"] ||
+                   [fnName isEqualToString:@"_ci_r001"] ||
+                   [fnName isEqualToString:@"_ci_rg01"] ||
+                   [fnName isEqualToString:@"_ci_a001"] ||
+                   [fnName isEqualToString:@"_ci_aaa1"]) {
+            if (lastColorNodeIdx == UINT32_MAX || dcNodeIdx == UINT32_MAX) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@ missing input nodes", fnName]}];
+                }
+                return nil;
+            }
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, lastColorNodeIdx);
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, dcNodeIdx);
+            lastColorNodeIdx = static_cast<uint32_t>(spec.nodes.size());
+            spec.nodes.push_back(std::move(ns));
+            continue;
+        } else if ([fnName isEqualToString:@"_ci_write_pixel"]) {
+            if (lastColorNodeIdx == UINT32_MAX) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                             userInfo:@{NSLocalizedDescriptionKey: @"_ci_write_pixel missing color input node"}];
+                }
+                return nil;
+            }
+            ns.args.emplace_back(NvAirStitchArgKind::Texture, 0U);
+            ns.args.emplace_back(NvAirStitchArgKind::NodeRef, lastColorNodeIdx);
+            ns.args.emplace_back(NvAirStitchArgKind::ThreadPosInGrid, 0U);
+            ns.args.emplace_back(NvAirStitchArgKind::BufferAddress, 0U, 0U, true);
+            spec.outputNodeIndex = static_cast<uint32_t>(spec.nodes.size());
+            spec.nodes.push_back(std::move(ns));
+            continue;
+        }
+
+        if (std::getenv("NVMTL_DEBUG")) {
+            std::fprintf(stderr, "[NVMTL] unsupported CIFilter stitch function: %s\n", [fnName UTF8String]);
+        }
+        if (error) {
+            *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Unsupported CIFilter stitch function: %@", fnName]}];
+        }
+        return nil;
+    }
+
+    if (spec.nodes.empty()) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                     userInfo:@{NSLocalizedDescriptionKey: @"CIFilter stitch graph empty"}];
+        }
+        return nil;
+    }
+    if (spec.outputNodeIndex >= spec.nodes.size()) {
+        spec.outputNodeIndex = static_cast<uint32_t>(spec.nodes.size() - 1U);
+    }
+
+    std::vector<NvAirStitchGraphSpec> specs;
+    specs.push_back(std::move(spec));
+    std::string errStr;
+    auto lib = NvMtlLibrary::createFromStitchedGraphs(std::move(specs), &errStr);
+    if (!lib) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"NVPascalMTL" code:-4
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:errStr.c_str()]}];
+        }
+        return nil;
+    }
+    return (id<MTLLibrary>)[[NVMTLLibrary alloc] initWithDevice:self backend:std::move(lib)];
 }
 - (id<MTLLibrary>)newLibraryWithImageFilterFunctionsSPI:(NSArray *)functions
                                imageFilterFunctionInfo:(const void *)info
