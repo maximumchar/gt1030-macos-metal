@@ -1554,15 +1554,38 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
         }
         if (t.kind == LlvmTypeKind::Struct) {
             uint32_t off = 0U;
+            uint32_t maxAl = 1U;
             for (uint32_t ft : t.paramTypes) {
                 uint32_t fs = llvmTypeSizeBytes(ft);
-                uint32_t al = (t.isPacked || fs == 0) ? 1U : std::min<uint32_t>(16U, fs);
+                uint32_t al = 1U;
+                if (!t.isPacked && ft < mod.types.size()) {
+                    const LlvmType &mt = mod.types[ft];
+                    if (mt.kind == LlvmTypeKind::Array) {
+                        al = std::min<uint32_t>(16U, std::max<uint32_t>(1U, llvmTypeSizeBytes(mt.elemType)));
+                    } else if (mt.kind == LlvmTypeKind::Struct) {
+                        al = std::min<uint32_t>(16U, std::max<uint32_t>(1U, fs));
+                    } else {
+                        al = fs ? std::min<uint32_t>(16U, fs) : 1U;
+                    }
+                }
+                if (al > maxAl) maxAl = al;
                 if (al > 1U && (off % al) != 0U) off += al - (off % al);
                 off += fs;
             }
+            if (!t.isPacked && maxAl > 1U && (off % maxAl) != 0U) off += maxAl - (off % maxAl);
             return std::max<uint32_t>(4U, off);
         }
         return 4U;
+    };
+
+    auto llvmTypeAlignBytes = [&](uint32_t tid) -> uint32_t {
+        if (tid >= mod.types.size()) return 4U;
+        const LlvmType &t = mod.types[tid];
+        if (t.kind == LlvmTypeKind::Array) {
+            return std::min<uint32_t>(16U, std::max<uint32_t>(1U, llvmTypeSizeBytes(t.elemType)));
+        }
+        uint32_t fs = llvmTypeSizeBytes(tid);
+        return fs ? std::min<uint32_t>(16U, fs) : 1U;
     };
 
     auto llvmStructFieldOffsetBytes = [&](uint32_t structTid, uint32_t fieldIdx) -> uint32_t {
@@ -1573,13 +1596,12 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
         uint32_t off = 0U;
         for (uint32_t i = 0; i < fieldIdx && i < t.paramTypes.size(); ++i) {
             uint32_t fs = llvmTypeSizeBytes(t.paramTypes[i]);
-            uint32_t al = (t.isPacked || fs == 0) ? 1U : std::min<uint32_t>(16U, fs);
+            uint32_t al = t.isPacked ? 1U : llvmTypeAlignBytes(t.paramTypes[i]);
             if (al > 1U && (off % al) != 0U) off += al - (off % al);
             off += fs;
         }
         if (fieldIdx < t.paramTypes.size() && !t.isPacked) {
-            uint32_t fs = llvmTypeSizeBytes(t.paramTypes[fieldIdx]);
-            uint32_t al = fs ? std::min<uint32_t>(16U, fs) : 1U;
+            uint32_t al = llvmTypeAlignBytes(t.paramTypes[fieldIdx]);
             if (al > 1U && (off % al) != 0U) off += al - (off % al);
         }
         return off;
@@ -4502,24 +4524,68 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                             valToSpv[inst.valueId]     = ld;
                             valToSpvType[inst.valueId] = sc;
                         } else {
-                            std::vector<uint32_t> elems;
-                            for (uint32_t e = 0; e < cnt; ++e) {
-                                uint32_t wOff = p.wordOffset;
-                                if (e > 0) {
-                                    uint32_t ec = spv.allocId();
-                                    uint32_t nx = spv.allocId();
-                                    spv.emit(spv::OpConstant, {uintTy, ec, e}, spv.typesConstsVars);
-                                    spv.emit(spv::OpIAdd, {uintTy, nx, p.wordOffset, ec}, spv.functions);
-                                    wOff = nx;
+                            uint32_t elemBits = 32U;
+                            if (inst.typeId < mod.types.size() && mod.types[inst.typeId].kind == LlvmTypeKind::Vector) {
+                                uint32_t et = mod.types[inst.typeId].elemType;
+                                if (et < mod.types.size() && mod.types[et].kind == LlvmTypeKind::Int) {
+                                    elemBits = mod.types[et].bits;
                                 }
-                                elems.push_back(loadWordAsScalar(wOff));
                             }
-                            uint32_t vecId = spv.allocId();
-                            std::vector<uint32_t> cw = {resSpvTy, vecId};
-                            cw.insert(cw.end(), elems.begin(), elems.end());
-                            spv.emit(spv::OpCompositeConstruct, cw, spv.functions);
-                            valToSpv[inst.valueId]     = vecId;
-                            valToSpvType[inst.valueId] = resSpvTy;
+                            if ((elemBits == 16U || elemBits == 8U) && sc == uintTy) {
+                                uint32_t perWord = 32U / elemBits;
+                                uint32_t numWords = (cnt + perWord - 1U) / perWord;
+                                std::vector<uint32_t> packedWords;
+                                packedWords.reserve(numWords);
+                                for (uint32_t wi = 0; wi < numWords; ++wi) {
+                                    uint32_t wOff = p.wordOffset;
+                                    if (wi > 0) {
+                                        uint32_t wc = spv.allocId();
+                                        uint32_t nx = spv.allocId();
+                                        spv.emit(spv::OpConstant, {uintTy, wc, wi}, spv.typesConstsVars);
+                                        spv.emit(spv::OpIAdd, {uintTy, nx, p.wordOffset, wc}, spv.functions);
+                                        wOff = nx;
+                                    }
+                                    packedWords.push_back(loadWordAsScalar(wOff));
+                                }
+                                uint32_t cntC = spv.allocId();
+                                spv.emit(spv::OpConstant, {uintTy, cntC, elemBits}, spv.typesConstsVars);
+                                std::vector<uint32_t> elems;
+                                elems.reserve(cnt);
+                                for (uint32_t e = 0; e < cnt; ++e) {
+                                    uint32_t wi = e / perWord;
+                                    uint32_t bitOff = (e % perWord) * elemBits;
+                                    uint32_t offC = spv.allocId();
+                                    uint32_t extId = spv.allocId();
+                                    spv.emit(spv::OpConstant, {uintTy, offC, bitOff}, spv.typesConstsVars);
+                                    spv.emit(spv::OpBitFieldUExtract, {uintTy, extId, packedWords[wi], offC, cntC}, spv.functions);
+                                    elems.push_back(extId);
+                                }
+                                uint32_t vecId = spv.allocId();
+                                std::vector<uint32_t> cw = {resSpvTy, vecId};
+                                cw.insert(cw.end(), elems.begin(), elems.end());
+                                spv.emit(spv::OpCompositeConstruct, cw, spv.functions);
+                                valToSpv[inst.valueId]     = vecId;
+                                valToSpvType[inst.valueId] = resSpvTy;
+                            } else {
+                                std::vector<uint32_t> elems;
+                                for (uint32_t e = 0; e < cnt; ++e) {
+                                    uint32_t wOff = p.wordOffset;
+                                    if (e > 0) {
+                                        uint32_t ec = spv.allocId();
+                                        uint32_t nx = spv.allocId();
+                                        spv.emit(spv::OpConstant, {uintTy, ec, e}, spv.typesConstsVars);
+                                        spv.emit(spv::OpIAdd, {uintTy, nx, p.wordOffset, ec}, spv.functions);
+                                        wOff = nx;
+                                    }
+                                    elems.push_back(loadWordAsScalar(wOff));
+                                }
+                                uint32_t vecId = spv.allocId();
+                                std::vector<uint32_t> cw = {resSpvTy, vecId};
+                                cw.insert(cw.end(), elems.begin(), elems.end());
+                                spv.emit(spv::OpCompositeConstruct, cw, spv.functions);
+                                valToSpv[inst.valueId]     = vecId;
+                                valToSpvType[inst.valueId] = resSpvTy;
+                            }
                         }
                     }
                 }
@@ -4882,6 +4948,36 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                     uint32_t cId = allocaCoordVal.count(rootPtr) ? allocaCoordVal[rootPtr] : getNullConst(v2f32Ty);
                     valToSpv[inst.valueId]     = cId;
                     valToSpvType[inst.valueId] = v2f32Ty;
+                } else if (cname.find("6sampleE") != std::string::npos &&
+                           cname.find("7samplerE") != std::string::npos &&
+                           inst.ops.size() >= 3) {
+                    // C++ wrapper helper like _MPSGaussianBlurTexture::sample(metal::sampler, float2)
+                    ensureImageTypes(true, false, true);
+                    uint32_t rootPtr = localGepField.count(inst.ops[0]) ? localGepField[inst.ops[0]].first : inst.ops[0];
+                    uint32_t imgVar = allocaTexVar.count(rootPtr) ? allocaTexVar[rootPtr] : (texMap.empty() ? 0U : texMap.begin()->second);
+                    uint32_t smpVar = samplerMap.count(inst.ops[1]) ? samplerMap[inst.ops[1]] : (allocaSmpVar.count(rootPtr) ? allocaSmpVar[rootPtr] : (samplerMap.empty() ? 0U : samplerMap.begin()->second));
+                    uint32_t coord  = getValOrZero(inst.ops[2], v2f32Ty);
+                    if (imgVar && smpVar) {
+                        uint32_t imgId = spv.allocId();
+                        uint32_t smpId = spv.allocId();
+                        uint32_t siId  = spv.allocId();
+                        uint32_t pxId  = spv.allocId();
+                        spv.emit(spv::OpLoad, {img2dSampledTy, imgId, imgVar}, spv.functions);
+                        spv.emit(spv::OpLoad, {samplerTy, smpId, smpVar}, spv.functions);
+                        spv.emit(spv::OpSampledImage, {sampledImg2dTy, siId, imgId, smpId}, spv.functions);
+                        if (opts.stage == NvAirStage::Fragment) {
+                            spv.emit(spv::OpImageSampleImplicitLod, {v4f32Ty, pxId, siId, coord}, spv.functions);
+                        } else {
+                            spv.emit(spv::OpImageSampleExplicitLod,
+                                     {v4f32Ty, pxId, siId, coord, spv::ImageOperandsLodMask, getNullConst(f32Ty)},
+                                     spv.functions);
+                        }
+                        valToSpv[inst.valueId]     = pxId;
+                        valToSpvType[inst.valueId] = v4f32Ty;
+                    } else if (inst.valueId != 0U) {
+                        valToSpv[inst.valueId]     = getNullConst(v4f32Ty);
+                        valToSpvType[inst.valueId] = v4f32Ty;
+                    }
                 } else if (cname.find("9coreimage7sampler6sampleE") != std::string::npos && inst.ops.size() >= 2) {
                     ensureImageTypes(true, false, true);
                     uint32_t rootPtr = localGepField.count(inst.ops[0]) ? localGepField[inst.ops[0]].first : inst.ops[0];

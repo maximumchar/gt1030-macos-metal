@@ -210,6 +210,7 @@ bool NvMtlTexture::syncFromIOSurfaceIfNeeded(NvMtlCommandBuffer &cb) {
             dev_->vk().vkCmdCopyImage(cb.cmdBuf_, latest->vkImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                       image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
             cb.transitionImage(shared_from_this(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            std::lock_guard<std::mutex> lk(ioSyncMu_);
             haveIoSeed_    = true;
             ioLoadPending_ = false;
             hasGpuData_    = true;
@@ -222,27 +223,30 @@ bool NvMtlTexture::syncFromIOSurfaceIfNeeded(NvMtlCommandBuffer &cb) {
     std::shared_ptr<NvMtlBuffer> srcBuf;
     uint32_t rowPixels = width_;
     uint32_t bpp = vkFormatBytesPerPixel(format_);
-    if (ioZeroCopy_) {
-        srcBuf = ioStaging_;
-        if (ioRowBytes_ >= width_ * bpp && (ioRowBytes_ % bpp) == 0U) {
-            rowPixels = ioRowBytes_ / bpp;
+    {
+        std::lock_guard<std::mutex> lk(ioSyncMu_);
+        if (ioZeroCopy_) {
+            srcBuf = ioStaging_;
+            if (ioRowBytes_ >= width_ * bpp && (ioRowBytes_ % bpp) == 0U) {
+                rowPixels = ioRowBytes_ / bpp;
+            }
+            if (ioSeedFn_) lastIoSeed_ = ioSeedFn_();
+        } else {
+            if (!ioUploadStaging_) {
+                ioUploadStaging_ = dev_->newBuffer(ioStaging_->length());
+                if (!ioUploadStaging_) return false;
+            }
+            uint32_t seed = 0U;
+            if (!ioLoadCb_(*ioUploadStaging_, &seed)) {
+                return false;
+            }
+            lastIoSeed_ = seed;
+            srcBuf = ioUploadStaging_;
         }
-        if (ioSeedFn_) lastIoSeed_ = ioSeedFn_();
-    } else {
-        if (!ioUploadStaging_) {
-            ioUploadStaging_ = dev_->newBuffer(ioStaging_->length());
-            if (!ioUploadStaging_) return false;
-        }
-        uint32_t seed = 0U;
-        if (!ioLoadCb_(*ioUploadStaging_, &seed)) {
-            return false;
-        }
-        lastIoSeed_ = seed;
-        srcBuf = ioUploadStaging_;
+        haveIoSeed_    = true;
+        ioLoadPending_ = false;
+        hasGpuData_    = true;
     }
-    haveIoSeed_    = true;
-    ioLoadPending_ = false;
-    hasGpuData_    = true;
     cb.keepTransientBuffer(srcBuf);
     cb.transitionImage(shared_from_this(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy reg {};
@@ -595,6 +599,11 @@ NvMtlCommandBuffer::~NvMtlCommandBuffer() {
     if (!dev_) return;
     if (submitted_ && !completed_) {
         waitUntilCompleted(3000000000ULL);
+    } else if (!submitted_) {
+        for (const auto &tex : flushTextures_) {
+            if (tex) tex->cancelPendingFlush();
+        }
+        flushTextures_.clear();
     }
     const auto &v = dev_->vk();
     VkDevice d = dev_->vkDevice();
@@ -797,8 +806,9 @@ void NvMtlCommandBuffer::encodeComputeDispatchEx(const std::shared_ptr<NvMtlComp
         if (e.vkType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || e.vkType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             uint32_t idx = (e.binding >= 512U) ? (e.binding - 512U) : ((e.binding >= 256U) ? (e.binding - 256U) : e.binding);
             if (idx < res.sampledTextures.size() && res.sampledTextures[idx]) {
-                res.sampledTextures[idx]->syncFromIOSurfaceIfNeeded(*this);
-                transitionImage(res.sampledTextures[idx],
+                const auto &tex = res.sampledTextures[idx];
+                tex->syncFromIOSurfaceIfNeeded(*this);
+                transitionImage(tex,
                                 (e.vkType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                                     ? VK_IMAGE_LAYOUT_GENERAL
                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -817,6 +827,23 @@ void NvMtlCommandBuffer::encodeComputeDispatchEx(const std::shared_ptr<NvMtlComp
             uint32_t idx = (e.binding >= 512U) ? (e.binding - 512U) : ((e.binding >= 256U) ? (e.binding - 256U) : e.binding);
             if (idx < res.sampledTextures.size() && res.sampledTextures[idx]) {
                 const auto &tex = res.sampledTextures[idx];
+                VkImageMemoryBarrier imgBar {};
+                imgBar.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                imgBar.srcAccessMask       = VK_ACCESS_SHADER_WRITE_BIT;
+                imgBar.dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                imgBar.oldLayout           = VK_IMAGE_LAYOUT_GENERAL;
+                imgBar.newLayout           = VK_IMAGE_LAYOUT_GENERAL;
+                imgBar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                imgBar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                imgBar.image               = tex->vkImage();
+                uint32_t mips   = tex->isView() ? 1U : std::max<uint32_t>(1U, tex->mipLevels());
+                uint32_t layers = tex->isView() ? 1U : std::max<uint32_t>(1U, tex->arrayLayers());
+                imgBar.subresourceRange    = {tex->aspectMask(), tex->isView() ? tex->baseMipLevel() : 0U, mips,
+                                              tex->isView() ? tex->baseArrayLayer() : 0U, layers};
+                v.vkCmdPipelineBarrier(cmdBuf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                       0, 0, nullptr, 0, nullptr, 1, &imgBar);
                 tex->markGpuUpdated();
                 tex->setFullDirtyRect();
                 recordIOSurfaceWrite(tex);
@@ -975,6 +1002,7 @@ void NvMtlCommandBuffer::enqueueFlushTexture(const std::shared_ptr<NvMtlTexture>
     for (const auto &existing : flushTextures_) {
         if (existing == tex) return;
     }
+    tex->markPendingFlush();
     flushTextures_.push_back(tex);
 }
 
@@ -1473,7 +1501,12 @@ bool NvMtlCommandBuffer::waitUntilCompleted(uint64_t timeoutNs) {
         for (const auto &tex : flushTextures_) {
             if (tex) tex->flushIOSurface();
         }
+    } else {
+        for (const auto &tex : flushTextures_) {
+            if (tex) tex->cancelPendingFlush();
+        }
     }
+    flushTextures_.clear();
     return submitOk_;
 }
 

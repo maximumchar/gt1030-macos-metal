@@ -3,6 +3,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -133,7 +134,15 @@ public:
         hasGpuData_ = v;
         if (v) ioLoadPending_ = false;
     }
+    void markPendingFlush() {
+        pendingGpuFlushes_.fetch_add(1U, std::memory_order_acq_rel);
+    }
+    void cancelPendingFlush() {
+        uint32_t prev = pendingGpuFlushes_.load(std::memory_order_relaxed);
+        while (prev > 0U && !pendingGpuFlushes_.compare_exchange_weak(prev, prev - 1U, std::memory_order_acq_rel)) {}
+    }
     void markGpuUpdated() {
+        std::lock_guard<std::mutex> lk(ioSyncMu_);
         hasGpuData_    = true;
         ioLoadPending_ = false;
         if (ioSeedFn_) {
@@ -144,6 +153,10 @@ public:
     bool hasGpuData() const { return hasGpuData_; }
     bool needsIoUpload() const {
         if (!ioStaging_ || !ioLoadCb_) return false;
+        // Our own GPU write + async IOSurface flush is newer than CPU IOSurface bytes;
+        // never clobber the GPU image with an in-flight/stale IOSurface readback.
+        if (pendingGpuFlushes_.load(std::memory_order_acquire) > 0U) return false;
+        std::lock_guard<std::mutex> lk(ioSyncMu_);
         if (!hasGpuData_ || ioLoadPending_ || !haveIoSeed_) return true;
         if (ioSeedFn_ && ioSeedFn_() != lastIoSeed_) return true;
         return false;
@@ -151,6 +164,7 @@ public:
     bool syncFromIOSurfaceIfNeeded(NvMtlCommandBuffer &cb);
     void flushIOSurface() {
         if (!ioStaging_) return;
+        std::lock_guard<std::mutex> lk(ioSyncMu_);
         uint32_t postSeed = 0U;
         if (ioZeroCopy_) {
             // Backing memory already aliases IOSurface physical pages via GMMU.
@@ -172,6 +186,8 @@ public:
         }
         ioLoadPending_ = false;
         hasGpuData_    = true;
+        uint32_t prev = pendingGpuFlushes_.load(std::memory_order_relaxed);
+        if (prev > 0U) pendingGpuFlushes_.fetch_sub(1U, std::memory_order_acq_rel);
     }
 
 private:
@@ -211,6 +227,8 @@ private:
     uint32_t                                             dirtyY_ {0};
     uint32_t                                             dirtyX1_ {0};
     uint32_t                                             dirtyY1_ {0};
+    mutable std::mutex                                   ioSyncMu_;
+    std::atomic<uint32_t>                                pendingGpuFlushes_ {0U};
     bool                                                 hasGpuData_ {false};
     bool                                                 ioLoadPending_ {false};
     bool                                                 haveIoSeed_ {false};
