@@ -1478,6 +1478,9 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
     auto isFloatSpvType = [&](uint32_t spvTy) {
         return spvTy == f32Ty || spvTy == v2f32Ty || spvTy == v3f32Ty || spvTy == v4f32Ty;
     };
+    auto isIntSpvType = [&](uint32_t spvTy) {
+        return spvTy == uintTy || spvTy == v2u32Ty || spvTy == v3u32Ty || spvTy == v4u32Ty;
+    };
     auto isBoolSpvType = [&](uint32_t spvTy) {
         return spvTy == boolTy || spvTy == v2bTy || spvTy == v3bTy || spvTy == v4bTy;
     };
@@ -2878,6 +2881,8 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
 
         // Find earliest selection header b with a non-dominated block inside its construct
         uint32_t pickJ = UINT32_MAX, pickD = UINT32_MAX, pickM = UINT32_MAX;
+        std::vector<uint32_t> toJPreds;
+        std::vector<uint32_t> bypassPreds;
         for (uint32_t b : rpo) {
             if (bbTerm[b].kind != PlannedTerm::CondBr || lHeaders.count(b)) continue;
             uint32_t tBB = bbTerm[b].tBB, fBB = bbTerm[b].fBB;
@@ -2891,8 +2896,8 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                 }
             }
             if (mBB >= numBB) continue;
-            // Search forward reachable nodes strictly before mBB that b does not dominate
-            uint32_t bestRank = UINT32_MAX;
+            // Collect all forward reachable non-dominated non-loop-header join candidates strictly before mBB
+            std::vector<uint32_t> candJs;
             std::vector<bool> vis(numBB, false);
             std::vector<uint32_t> q;
             auto addQ = [&](uint32_t u) {
@@ -2903,57 +2908,75 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
             addQ(tBB); addQ(fBB);
             for (size_t h = 0; h < q.size(); ++h) {
                 uint32_t u = q[h];
-                if (!domFn(b, u) && rank[u] < bestRank) {
-                    bestRank = rank[u];
-                    pickJ    = u;
+                if (!domFn(b, u) && !lHeaders.count(u) && preds[u].size() >= 2U) {
+                    candJs.push_back(u);
                 }
                 if (bbTerm[u].kind == PlannedTerm::Br) addQ(bbTerm[u].tBB);
                 else if (bbTerm[u].kind == PlannedTerm::CondBr) { addQ(bbTerm[u].tBB); addQ(bbTerm[u].fBB); }
             }
-            if (pickJ != UINT32_MAX) {
-                // Find earliest block M after pickJ that post-dominates pickJ and has a common dominator D with pickJ
-                if (!lHeaders.count(pickJ)) {
-                    for (size_t xi = rank[pickJ] + 1U; xi < rpo.size(); ++xi) {
-                        uint32_t x = rpo[xi];
-                        if (!((pd[pickJ][x / 64U] >> (x % 64U)) & 1ULL)) continue;
-                        uint32_t bestD = UINT32_MAX, bestDRank = 0;
-                        for (uint32_t d : rpo) {
-                            if (d != pickJ && domFn(d, pickJ) && domFn(d, x) &&
-                                ((pd[d][x / 64U] >> (x % 64U)) & 1ULL) && rank[d] >= bestDRank) {
-                                bestDRank = rank[d];
-                                bestD     = d;
-                            }
-                        }
-                        if (bestD != UINT32_MAX) {
-                            pickD = bestD;
-                            pickM = x;
-                            break;
+            std::sort(candJs.begin(), candJs.end(), [&](uint32_t a, uint32_t c) {
+                return rank[a] < rank[c];
+            });
+            for (uint32_t candJ : candJs) {
+                for (size_t xi = rank[candJ] + 1U; xi < rpo.size(); ++xi) {
+                    uint32_t x = rpo[xi];
+                    if (!((pd[candJ][x / 64U] >> (x % 64U)) & 1ULL)) continue;
+                    uint32_t bestD = UINT32_MAX, bestDRank = 0;
+                    for (uint32_t d : rpo) {
+                        if (d != candJ && d != x && domFn(d, candJ) &&
+                            ((pd[d][x / 64U] >> (x % 64U)) & 1ULL) && rank[d] >= bestDRank) {
+                            bestDRank = rank[d];
+                            bestD     = d;
                         }
                     }
+                    if (bestD == UINT32_MAX) continue;
+
+                    std::unordered_set<uint32_t> jRegionEarly;
+                    {
+                        std::vector<uint32_t> jq = {candJ};
+                        jRegionEarly.insert(candJ);
+                        for (size_t h = 0; h < jq.size(); ++h) {
+                            uint32_t u = jq[h];
+                            auto pushJ = [&](uint32_t nx) {
+                                if (nx < numBB && nx != x && rank[nx] > rank[u] && rank[nx] < rank[x] && !jRegionEarly.count(nx)) {
+                                    jRegionEarly.insert(nx);
+                                    jq.push_back(nx);
+                                }
+                            };
+                            if (bbTerm[u].kind == PlannedTerm::Br) pushJ(bbTerm[u].tBB);
+                            else if (bbTerm[u].kind == PlannedTerm::CondBr) { pushJ(bbTerm[u].tBB); pushJ(bbTerm[u].fBB); }
+                        }
+                    }
+
+                    std::vector<uint32_t> candToJ;
+                    std::vector<uint32_t> candBypass;
+                    for (uint32_t u : rpo) {
+                        if (!domFn(bestD, u) || domFn(candJ, u) || jRegionEarly.count(u) || rank[u] >= rank[x]) continue;
+                        bool uToJ = false, uToM = false;
+                        if (bbTerm[u].kind == PlannedTerm::Br) {
+                            if (bbTerm[u].tBB == candJ) uToJ = true;
+                            else if (bbTerm[u].tBB == x) uToM = true;
+                        } else if (bbTerm[u].kind == PlannedTerm::CondBr) {
+                            if (bbTerm[u].tBB == candJ || bbTerm[u].fBB == candJ) uToJ = true;
+                            if (bbTerm[u].tBB == x || bbTerm[u].fBB == x) uToM = true;
+                        }
+                        if (uToJ) candToJ.push_back(u);
+                        if (uToM) candBypass.push_back(u);
+                    }
+                    if (candToJ.size() >= 2U && !candBypass.empty()) {
+                        pickJ = candJ;
+                        pickD = bestD;
+                        pickM = x;
+                        toJPreds = std::move(candToJ);
+                        bypassPreds = std::move(candBypass);
+                        break;
+                    }
                 }
-                if (pickM < numBB) break;
-                pickJ = UINT32_MAX; pickD = UINT32_MAX; pickM = UINT32_MAX;
+                if (pickJ != UINT32_MAX) break;
             }
+            if (pickJ != UINT32_MAX) break;
         }
         if (pickJ == UINT32_MAX) break;
-
-        // Collect all edges under D entering J (toJ) and edges under D (outside J) jumping to M (bypassEdges)
-        std::vector<uint32_t> toJPreds;
-        std::vector<uint32_t> bypassPreds;
-        for (uint32_t u : rpo) {
-            if (!domFn(pickD, u) || domFn(pickJ, u) || rank[u] >= rank[pickM]) continue;
-            bool uToJ = false, uToM = false;
-            if (bbTerm[u].kind == PlannedTerm::Br) {
-                if (bbTerm[u].tBB == pickJ) uToJ = true;
-                else if (bbTerm[u].tBB == pickM) uToM = true;
-            } else if (bbTerm[u].kind == PlannedTerm::CondBr) {
-                if (bbTerm[u].tBB == pickJ || bbTerm[u].fBB == pickJ) uToJ = true;
-                if (bbTerm[u].tBB == pickM || bbTerm[u].fBB == pickM) uToM = true;
-            }
-            if (uToJ) toJPreds.push_back(u);
-            if (uToM) bypassPreds.push_back(u);
-        }
-        if (toJPreds.empty() || bypassPreds.empty()) break;
 
         // Split any block u that has edges to BOTH J and M by introducing a tiny trampoline T for its M-arm
         std::unordered_map<uint32_t, uint32_t> bypassTrampForOrig; // newBB -> orig u
@@ -3089,7 +3112,7 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
             for (size_t h = 0; h < jq.size(); ++h) {
                 uint32_t u = jq[h];
                 auto pushJ = [&](uint32_t nx) {
-                    if (nx < numBB && nx != pickM && rank[nx] < rank[pickM] && !jRegion.count(nx)) {
+                    if (nx < numBB && nx != pickM && rank[nx] > rank[u] && rank[nx] < rank[pickM] && !jRegion.count(nx)) {
                         jRegion.insert(nx);
                         jq.push_back(nx);
                     }
@@ -4174,7 +4197,36 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                     case 14: cmpOp = spv::OpFUnordNotEqual; break;
                     default: cmpOp = spv::OpFOrdEqual; break;
                     }
-                } else {
+                } else if (isBoolSpvType(opTy)) {
+                    if (inst.subOp == 32 || inst.subOp == 33) {
+                        cmpOp = (inst.subOp == 32) ? spv::OpLogicalEqual : spv::OpLogicalNotEqual;
+                    } else {
+                        uint32_t uTy = (cnt > 1) ? getVecType(uintTy, cnt) : uintTy;
+                        uint32_t ones = c1Id, zeros = c0Id;
+                        if (cnt > 1) {
+                            std::vector<uint32_t> w1 = {uTy, spv.allocId()}, w0 = {uTy, spv.allocId()};
+                            for (uint32_t k = 0; k < cnt; ++k) { w1.push_back(c1Id); w0.push_back(c0Id); }
+                            spv.emit(spv::OpCompositeConstruct, w1, spv.functions);
+                            spv.emit(spv::OpCompositeConstruct, w0, spv.functions);
+                            ones = w1[1]; zeros = w0[1];
+                        }
+                        uint32_t lU = spv.allocId(), rU = spv.allocId();
+                        spv.emit(spv::OpSelect, {uTy, lU, lhs, ones, zeros}, spv.functions);
+                        spv.emit(spv::OpSelect, {uTy, rU, rhs, ones, zeros}, spv.functions);
+                        lhs = lU; rhs = rU;
+                        switch (inst.subOp) {
+                        case 34: cmpOp = spv::OpUGreaterThan; break;
+                        case 35: cmpOp = spv::OpUGreaterThanEqual; break;
+                        case 36: cmpOp = spv::OpULessThan; break;
+                        case 37: cmpOp = spv::OpULessThanEqual; break;
+                        case 38: cmpOp = spv::OpSGreaterThan; break;
+                        case 39: cmpOp = spv::OpSGreaterThanEqual; break;
+                        case 40: cmpOp = spv::OpSLessThan; break;
+                        case 41: cmpOp = spv::OpSLessThanEqual; break;
+                        default: break;
+                        }
+                    }
+                } else if (isIntSpvType(opTy)) {
                     switch (inst.subOp) {
                     case 32: cmpOp = spv::OpIEqual; break;
                     case 33: cmpOp = spv::OpINotEqual; break;
@@ -4188,6 +4240,58 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                     case 41: cmpOp = spv::OpSLessThanEqual; break;
                     default: break;
                     }
+                } else {
+                    std::function<uint32_t(uint32_t, uint32_t, uint32_t)> emitAggEq =
+                        [&](uint32_t ty, uint32_t a, uint32_t b) -> uint32_t {
+                        if (isFloatSpvType(ty) || isIntSpvType(ty) || isBoolSpvType(ty)) {
+                            uint32_t fSc = 0, fCnt = 1;
+                            getElemTypeAndCount(ty, fSc, fCnt);
+                            uint32_t fBoolTy = (fCnt > 1) ? getVecType(boolTy, fCnt) : boolTy;
+                            spv::Op eqOp = isFloatSpvType(ty) ? spv::OpFOrdEqual
+                                           : (isBoolSpvType(ty) ? spv::OpLogicalEqual : spv::OpIEqual);
+                            uint32_t c = spv.allocId();
+                            spv.emit(eqOp, {fBoolTy, c, a, b}, spv.functions);
+                            if (fCnt > 1) {
+                                uint32_t allId = spv.allocId();
+                                spv.emit(spv::OpAll, {boolTy, allId, c}, spv.functions);
+                                return allId;
+                            }
+                            return c;
+                        }
+                        auto itS = structFieldSpvTys.find(ty);
+                        if (itS != structFieldSpvTys.end() && !itS->second.empty()) {
+                            uint32_t acc = 0;
+                            for (uint32_t fi = 0; fi < itS->second.size(); ++fi) {
+                                uint32_t fTy = itS->second[fi];
+                                uint32_t ea = spv.allocId(), eb = spv.allocId();
+                                spv.emit(spv::OpCompositeExtract, {fTy, ea, a, fi}, spv.functions);
+                                spv.emit(spv::OpCompositeExtract, {fTy, eb, b, fi}, spv.functions);
+                                uint32_t feq = emitAggEq(fTy, ea, eb);
+                                if (acc == 0) {
+                                    acc = feq;
+                                } else {
+                                    uint32_t next = spv.allocId();
+                                    spv.emit(spv::OpLogicalAnd, {boolTy, next, acc, feq}, spv.functions);
+                                    acc = next;
+                                }
+                            }
+                            return acc;
+                        }
+                        uint32_t tId = spv.allocId();
+                        spv.emit(spv::OpLogicalNot, {boolTy, tId, getNullConst(boolTy)}, spv.functions);
+                        return tId;
+                    };
+                    uint32_t res = getNullConst(boolTy);
+                    if (inst.subOp == 32) {
+                        res = emitAggEq(opTy, lhs, rhs);
+                    } else if (inst.subOp == 33) {
+                        uint32_t eq = emitAggEq(opTy, lhs, rhs);
+                        res = spv.allocId();
+                        spv.emit(spv::OpLogicalNot, {boolTy, res, eq}, spv.functions);
+                    }
+                    valToSpv[inst.valueId]     = res;
+                    valToSpvType[inst.valueId] = boolTy;
+                    cmpOp = spv::OpNop;
                 }
                 if (cmpOp != spv::OpNop) {
                     uint32_t res = spv.allocId();

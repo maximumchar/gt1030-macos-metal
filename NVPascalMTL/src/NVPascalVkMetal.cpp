@@ -92,7 +92,7 @@ static std::string nvSpirvDiskCachePath(NvAirStage targetStage,
     if (outDir) *outDir = dir;
 
     NvFnv128 h;
-    static const char kVerTag[] = "nvair_v22s_1";
+    static const char kVerTag[] = "nvair_v22x_1";
     h.update(kVerTag, sizeof(kVerTag) - 1);
     uint32_t st = static_cast<uint32_t>(targetStage);
     h.updateVal(st);
@@ -2698,7 +2698,13 @@ std::shared_ptr<NvMtlComputePipeline> NvMtlDevice::newComputePipeline(const std:
     std::vector<uint32_t> localSpv;
     const std::vector<uint32_t> *spvPtr = &fn->spirv();
     if (fn->hasStitchGraph() || spvPtr->empty()) {
-        if (!fn->compileForStage(NvAirStage::Compute, localSpv, errOut)) return nullptr;
+        if (!fn->compileForStage(NvAirStage::Compute, localSpv, errOut)) {
+            os_log_error(OS_LOG_DEFAULT,
+                         "NVPascalMTL: newComputePipeline FAILED fn=%{public}s stage=compile err=%{public}s",
+                         fn->name().c_str(),
+                         (errOut && !errOut->empty()) ? errOut->c_str() : "compileForStage failed");
+            return nullptr;
+        }
         spvPtr = &localSpv;
     }
     const std::vector<uint32_t> &spv = *spvPtr;
@@ -2710,6 +2716,9 @@ std::shared_ptr<NvMtlComputePipeline> NvMtlDevice::newComputePipeline(const std:
     VkShaderModuleCreateInfo smci {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
                                    spv.size() * sizeof(uint32_t), spv.data()};
     if (api_.vkCreateShaderModule(device_, &smci, nullptr, &pipe->shaderMod_) != VK_SUCCESS) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "NVPascalMTL: newComputePipeline FAILED fn=%{public}s stage=vkCreateShaderModule err=failed",
+                     fn->name().c_str());
         if (errOut) *errOut = "vkCreateShaderModule failed";
         return nullptr;
     }
@@ -2745,7 +2754,11 @@ std::shared_ptr<NvMtlComputePipeline> NvMtlDevice::newComputePipeline(const std:
     cpci.stage.module = pipe->shaderMod_;
     cpci.stage.pName  = fn->name().c_str();
     cpci.layout       = pipe->pipeLayout_;
-    if (api_.vkCreateComputePipelines(device_, pipelineCache_, 1, &cpci, nullptr, &pipe->pipeline_) != VK_SUCCESS) {
+    VkResult cRes = api_.vkCreateComputePipelines(device_, pipelineCache_, 1, &cpci, nullptr, &pipe->pipeline_);
+    if (cRes != VK_SUCCESS) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "NVPascalMTL: newComputePipeline FAILED fn=%{public}s stage=vkCreateComputePipelines err=%d spvWords=%zu",
+                     fn->name().c_str(), static_cast<int>(cRes), spv.size());
         if (errOut) *errOut = "vkCreateComputePipelines failed";
         return nullptr;
     }
