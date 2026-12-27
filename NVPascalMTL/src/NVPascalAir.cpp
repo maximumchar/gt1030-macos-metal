@@ -173,6 +173,8 @@ struct LlvmConst {
     bool                  isNull {false};
     bool                  isUndef {false};
     uint64_t              intVal {0};
+    bool                  isCastAlias {false};
+    uint32_t              castSrcId {0};
     std::vector<uint32_t> dataWords;
     std::vector<uint32_t> aggElems; // value IDs for CST_CODE_AGGREGATE / GEP
 };
@@ -212,6 +214,8 @@ struct AirParamMeta {
     AirParamKind kind {AirParamKind::Unknown};
     uint32_t     argIndex {0};
     uint32_t     locationIndex {0};
+    uint32_t     locationGlobalValId {0};
+    uint32_t     fcPredGlobalValId {0};
     uint32_t     addrSpace {0};
     std::string  typeName;
 };
@@ -676,6 +680,9 @@ private:
             c.intVal  = ops[0];
         } else if (code == 7) { // AGGREGATE
             for (uint64_t v : ops) c.aggElems.push_back(static_cast<uint32_t>(v));
+        } else if (code == 11 && ops.size() >= 3) { // CST_CODE_CE_CAST: [opcode, opty, opValId]
+            c.isCastAlias = true;
+            c.castSrcId   = static_cast<uint32_t>(ops[2]);
         } else if (code == 22) { // CST_CODE_DATA
             for (uint64_t w : ops) c.dataWords.push_back(static_cast<uint32_t>(w));
         }
@@ -848,9 +855,20 @@ private:
                                 else if (sub->str == "air.threads_per_threadgroup") apm.kind = AirParamKind::ThreadsPerGroup;
                                 else if (sub->str == "air.location_index" && k + 1 < pm->elems.size()) {
                                     uint32_t loc = 0;
-                                    if (findConstInt(getItem(pm->elems[k + 1]), loc)) {
+                                    const auto *locMd = getItem(pm->elems[k + 1]);
+                                    if (findConstInt(locMd, loc)) {
                                         apm.locationIndex = loc;
                                         explicitInLoc = loc;
+                                    } else if (locMd && locMd->kind == LlvmMetadataItem::Kind::Value) {
+                                        apm.locationGlobalValId = locMd->valueId;
+                                    }
+                                } else if (sub->str == "air.function_constant" && k + 1 < pm->elems.size()) {
+                                    const auto *fcNode = getItem(pm->elems[k + 1]);
+                                    if (fcNode && fcNode->kind == LlvmMetadataItem::Kind::Node && !fcNode->elems.empty()) {
+                                        const auto *predMd = getItem(fcNode->elems[0]);
+                                        if (predMd && predMd->kind == LlvmMetadataItem::Kind::Value) {
+                                            apm.fcPredGlobalValId = predMd->valueId;
+                                        }
                                     }
                                 } else if (sub->str == "air.address_space" && k + 1 < pm->elems.size()) {
                                     uint32_t as = 0;
@@ -1736,7 +1754,8 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
         if (needStorage && !img2dStorageTy) {
             img2dStorageTy  = spv.allocId();
             ptrImgStorageTy = spv.allocId();
-            spv.emit(spv::OpTypeImage, {img2dStorageTy, f32Ty, spv::Dim2D, 0U, 0U, 0U, 2U, spv::ImageFormatRgba8}, spv.typesConstsVars);
+            spv.emit(spv::OpCapability, {spv::CapabilityStorageImageWriteWithoutFormat}, spv.caps);
+            spv.emit(spv::OpTypeImage, {img2dStorageTy, f32Ty, spv::Dim2D, 0U, 0U, 0U, 2U, spv::ImageFormatUnknown}, spv.typesConstsVars);
             spv.emit(spv::OpTypePointer, {ptrImgStorageTy, spv::StorageClassUniformConstant, img2dStorageTy}, spv.typesConstsVars);
         }
         if (needSampler && !samplerTy) {
@@ -1857,245 +1876,10 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
         return wgVarId;
     };
 
-    // Map function parameters (metadata-first with fallback)
-    uint32_t nextBufFallback = (opts.stage == NvAirStage::Fragment) ? 128U : 0U;
-    uint32_t nextLocFallback = 0U;
-    for (const auto &am : targetFn->airParams) {
-        if (am.kind == AirParamKind::VertexInput || am.kind == AirParamKind::StageIn) {
-            if (am.locationIndex >= nextLocFallback) nextLocFallback = am.locationIndex + 1U;
-        }
-    }
-    std::vector<std::pair<uint32_t, AirParamKind>> pendingBuiltinArgLoads;
-    std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pendingInputVarLoads; // valId, inputVarId, spvTy
-
-    uint32_t specLsX = 0U, specLsY = 0U, specLsZ = 0U, specWgVec = 0U;
-    if (opts.stage == NvAirStage::Compute) {
-        specLsX = spv.allocId();
-        specLsY = spv.allocId();
-        specLsZ = spv.allocId();
-        specWgVec = spv.allocId();
-        spv.emit(spv::OpDecorate, {specLsX, spv::DecorationSpecId, 0U}, spv.decorations);
-        spv.emit(spv::OpDecorate, {specLsY, spv::DecorationSpecId, 1U}, spv.decorations);
-        spv.emit(spv::OpDecorate, {specLsZ, spv::DecorationSpecId, 2U}, spv.decorations);
-        spv.emit(spv::OpSpecConstant, {uintTy, specLsX, opts.localSizeX}, spv.typesConstsVars);
-        spv.emit(spv::OpSpecConstant, {uintTy, specLsY, opts.localSizeY}, spv.typesConstsVars);
-        spv.emit(spv::OpSpecConstant, {uintTy, specLsZ, opts.localSizeZ}, spv.typesConstsVars);
-        spv.emit(spv::OpSpecConstantComposite, {v3u32Ty, specWgVec, specLsX, specLsY, specLsZ}, spv.typesConstsVars);
-        spv.emit(spv::OpDecorate, {specWgVec, spv::DecorationBuiltIn, spv::BuiltInWorkgroupSize}, spv.decorations);
-    }
-
-    if (targetFn->typeId < mod.types.size() && mod.types[targetFn->typeId].kind == LlvmTypeKind::Function) {
-        const auto &ptys = mod.types[targetFn->typeId].paramTypes;
-        for (size_t i = 0; i < ptys.size(); ++i) {
-            uint32_t valId = targetFn->firstArgValId + static_cast<uint32_t>(i);
-            uint32_t ptId  = ptys[i];
-            const LlvmType *lt = (ptId < mod.types.size()) ? &mod.types[ptId] : nullptr;
-            auto itMeta = metaByArg.find(static_cast<uint32_t>(i));
-
-            AirParamKind kind = AirParamKind::Unknown;
-            uint32_t locIdx = 0;
-            if (itMeta != metaByArg.end()) {
-                kind   = itMeta->second.kind;
-                locIdx = itMeta->second.locationIndex;
-            } else if (lt && lt->kind == LlvmTypeKind::Ptr) {
-                kind   = AirParamKind::Buffer;
-                locIdx = nextBufFallback;
-            } else if (opts.stage == NvAirStage::Compute) {
-                kind = AirParamKind::ThreadPosInGrid;
-            } else {
-                kind   = AirParamKind::VertexInput;
-                locIdx = nextLocFallback++;
-            }
-
-            if (kind == AirParamKind::Buffer) {
-                if (itMeta != metaByArg.end() && itMeta->second.addrSpace == 3U) {
-                    ensureWorkgroupTypes();
-                    uint32_t varId = spv.allocId();
-                    spv.emit(spv::OpVariable, {ptrWgArrTy, varId, spv::StorageClassWorkgroup}, spv.typesConstsVars);
-                    ptrMap[valId]       = {varId, c0Id, lt ? lt->elemType : 0U, false, true};
-                    valToSpv[valId]     = c0Id;
-                    valToSpvType[valId] = uintTy;
-                } else {
-                    uint32_t bind = (itMeta != metaByArg.end())
-                                        ? (((opts.stage == NvAirStage::Fragment) ? 128U : 0U) + locIdx)
-                                        : nextBufFallback++;
-                    uint32_t varId = spv.allocId();
-                    spv.emit(spv::OpVariable, {ptrSsboTy, varId, spv::StorageClassUniform}, spv.typesConstsVars);
-                    spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
-                    spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, bind}, spv.decorations);
-                    ptrMap[valId]       = {varId, c0Id, lt ? lt->elemType : 0U, false, false};
-                    valToSpv[valId]     = c0Id;
-                    valToSpvType[valId] = uintTy;
-                }
-            } else if (kind == AirParamKind::TextureSample || kind == AirParamKind::TextureRead) {
-                ensureImageTypes(true, false, true);
-                uint32_t varId = spv.allocId();
-                spv.emit(spv::OpVariable, {ptrImgSampledTy, varId, spv::StorageClassUniformConstant}, spv.typesConstsVars);
-                spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
-                spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, 256U + locIdx}, spv.decorations);
-                texMap[valId]       = varId;
-                texKindMap[valId]   = 1U;
-                valToSpv[valId]     = c0Id;
-                valToSpvType[valId] = uintTy;
-            } else if (kind == AirParamKind::TextureWrite) {
-                ensureImageTypes(false, true, false);
-                uint32_t varId = spv.allocId();
-                spv.emit(spv::OpVariable, {ptrImgStorageTy, varId, spv::StorageClassUniformConstant}, spv.typesConstsVars);
-                spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
-                spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, 512U + locIdx}, spv.decorations);
-                texMap[valId]       = varId;
-                texKindMap[valId]   = 2U;
-                valToSpv[valId]     = c0Id;
-                valToSpvType[valId] = uintTy;
-            } else if (kind == AirParamKind::Sampler) {
-                ensureImageTypes(false, false, true);
-                uint32_t varId = spv.allocId();
-                spv.emit(spv::OpVariable, {ptrSamplerTy, varId, spv::StorageClassUniformConstant}, spv.typesConstsVars);
-                spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
-                spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, 384U + locIdx}, spv.decorations);
-                samplerMap[valId]   = varId;
-                valToSpv[valId]     = c0Id;
-                valToSpvType[valId] = uintTy;
-            } else if (kind == AirParamKind::ThreadPosInGrid) {
-                (void)getGlobalInvocationVar();
-                pendingBuiltinArgLoads.push_back({valId, kind});
-                valToSpvType[valId] = llvmTypeToSpv(ptId);
-            } else if (kind == AirParamKind::ThreadPosInGroup) {
-                (void)getLocalInvocationVar();
-                pendingBuiltinArgLoads.push_back({valId, kind});
-                valToSpvType[valId] = llvmTypeToSpv(ptId);
-            } else if (kind == AirParamKind::GroupPosInGrid) {
-                (void)getWorkgroupIdVar();
-                pendingBuiltinArgLoads.push_back({valId, kind});
-                valToSpvType[valId] = llvmTypeToSpv(ptId);
-            } else if (kind == AirParamKind::ThreadsPerGroup) {
-                uint32_t lx = specLsX ? specLsX : spv.allocId();
-                uint32_t ly = specLsY ? specLsY : spv.allocId();
-                uint32_t lvec = specWgVec ? specWgVec : spv.allocId();
-                if (!specLsX) {
-                    uint32_t lz = spv.allocId();
-                    spv.emit(spv::OpConstant, {uintTy, lx, opts.localSizeX}, spv.typesConstsVars);
-                    spv.emit(spv::OpConstant, {uintTy, ly, opts.localSizeY}, spv.typesConstsVars);
-                    spv.emit(spv::OpConstant, {uintTy, lz, opts.localSizeZ}, spv.typesConstsVars);
-                    spv.emit(spv::OpConstantComposite, {v3u32Ty, lvec, lx, ly, lz}, spv.typesConstsVars);
-                }
-                uint32_t wantTy = llvmTypeToSpv(ptId);
-                if (wantTy == v3u32Ty) {
-                    valToSpv[valId] = lvec;
-                    valToSpvType[valId] = v3u32Ty;
-                } else if (wantTy == v2u32Ty) {
-                    uint32_t v2 = spv.allocId();
-                    spv.emit(specWgVec ? spv::OpSpecConstantComposite : spv::OpConstantComposite,
-                             {v2u32Ty, v2, lx, ly}, spv.typesConstsVars);
-                    valToSpv[valId] = v2;
-                    valToSpvType[valId] = v2u32Ty;
-                } else {
-                    valToSpv[valId] = lx;
-                    valToSpvType[valId] = uintTy;
-                }
-            } else if (opts.stage == NvAirStage::Compute) {
-                uint32_t inTy = llvmTypeToSpv(ptId);
-                if (inTy == voidTy) inTy = uintTy;
-                valToSpv[valId]     = getNullConst(inTy);
-                valToSpvType[valId] = inTy;
-            } else if (kind == AirParamKind::VertexId) {
-                uint32_t vid = getVertexIndexVar();
-                pendingInputVarLoads.push_back({valId, vid, uintTy});
-                valToSpvType[valId] = uintTy;
-            } else if (kind == AirParamKind::InstanceId) {
-                uint32_t iid = getInstanceIndexVar();
-                pendingInputVarLoads.push_back({valId, iid, uintTy});
-                valToSpvType[valId] = uintTy;
-            } else if (kind == AirParamKind::FbFetch) {
-                uint32_t inTy = llvmTypeToSpv(ptId);
-                if (inTy == voidTy) inTy = v4f32Ty;
-                valToSpv[valId]     = getNullConst(inTy);
-                valToSpvType[valId] = inTy;
-            } else if (opts.stage == NvAirStage::Vertex && itMeta == metaByArg.end() && lt && lt->kind == LlvmTypeKind::Int) {
-                uint32_t bid = (!vertIdxVarId) ? getVertexIndexVar() : (!instIdxVarId ? getInstanceIndexVar() : 0U);
-                if (bid) {
-                    pendingInputVarLoads.push_back({valId, bid, uintTy});
-                } else {
-                    valToSpv[valId] = c0Id;
-                }
-                valToSpvType[valId] = uintTy;
-            } else if (opts.stage == NvAirStage::Fragment && kind == AirParamKind::Position) {
-                uint32_t fcv = getFragCoordVar();
-                pendingInputVarLoads.push_back({valId, fcv, v4f32Ty});
-                valToSpvType[valId] = v4f32Ty;
-            } else {
-                uint32_t inTy = llvmTypeToSpv(ptId);
-                if (inTy == voidTy) inTy = v4f32Ty;
-                uint32_t p = spv.allocId();
-                uint32_t iv = spv.allocId();
-                spv.emit(spv::OpTypePointer, {p, spv::StorageClassInput, inTy}, spv.typesConstsVars);
-                spv.emit(spv::OpVariable, {p, iv, spv::StorageClassInput}, spv.typesConstsVars);
-                if (opts.stage == NvAirStage::Fragment && inTy == boolTy) {
-                    // VUID-StandaloneSpirv-Input-07290: OpTypeBool Input requires a BuiltIn decoration.
-                    spv.emit(spv::OpDecorate, {iv, spv::DecorationBuiltIn, spv::BuiltInFrontFacing}, spv.decorations);
-                } else {
-                    spv.emit(spv::OpDecorate, {iv, spv::DecorationLocation, locIdx}, spv.decorations);
-                }
-                epIfaceVars.push_back(iv);
-                pendingInputVarLoads.push_back({valId, iv, inTy});
-                valToSpvType[valId] = inTy;
-            }
-        }
-    }
-
-    // Stage outputs (Vertex Position + VertexOutputs, or Fragment Color0)
-    struct StageOutSlot {
-        bool     isPosition {false};
-        uint32_t varId {0};
-        uint32_t spvTy {0};
-    };
-    std::vector<StageOutSlot> stageOuts;
-    if (opts.stage == NvAirStage::Vertex || opts.stage == NvAirStage::Fragment) {
-        if (!targetFn->airOutputs.empty()) {
-            for (const auto &ao : targetFn->airOutputs) {
-                uint32_t outTy = v4f32Ty;
-                if (ao.typeName == "float2") outTy = v2f32Ty;
-                else if (ao.typeName == "float3") outTy = v3f32Ty;
-                else if (ao.typeName == "float") outTy = f32Ty;
-                uint32_t p = spv.allocId();
-                uint32_t ov = spv.allocId();
-                spv.emit(spv::OpTypePointer, {p, spv::StorageClassOutput, outTy}, spv.typesConstsVars);
-                spv.emit(spv::OpVariable, {p, ov, spv::StorageClassOutput}, spv.typesConstsVars);
-                if (ao.kind == AirParamKind::Position) {
-                    spv.emit(spv::OpDecorate, {ov, spv::DecorationBuiltIn, spv::BuiltInPosition}, spv.decorations);
-                } else {
-                    spv.emit(spv::OpDecorate, {ov, spv::DecorationLocation, ao.locationIndex}, spv.decorations);
-                }
-                epIfaceVars.push_back(ov);
-                stageOuts.push_back({ao.kind == AirParamKind::Position, ov, outTy});
-            }
-        } else {
-            uint32_t p = spv.allocId();
-            uint32_t ov = spv.allocId();
-            spv.emit(spv::OpTypePointer, {p, spv::StorageClassOutput, v4f32Ty}, spv.typesConstsVars);
-            spv.emit(spv::OpVariable, {p, ov, spv::StorageClassOutput}, spv.typesConstsVars);
-            if (opts.stage == NvAirStage::Vertex) {
-                spv.emit(spv::OpDecorate, {ov, spv::DecorationBuiltIn, spv::BuiltInPosition}, spv.decorations);
-            } else {
-                spv.emit(spv::OpDecorate, {ov, spv::DecorationLocation, 0U}, spv.decorations);
-            }
-            epIfaceVars.push_back(ov);
-            stageOuts.push_back({opts.stage == NvAirStage::Vertex, ov, v4f32Ty});
-        }
-    }
-
-    uint32_t modConstStart = static_cast<uint32_t>(mod.globals.size() + mod.functions.size());
-    materializeConsts(mod.modConsts, modConstStart);
-    auto modOnlyValToSpv        = valToSpv;
-    auto modOnlyValToSpvType    = valToSpvType;
-    auto modOnlyConstIntValues  = constIntValues;
-    auto modOnlyConstUndefIds   = constUndefIds;
-    auto modOnlyConstVecWords   = constVecWords;
-    materializeConsts(targetFn->consts, targetFn->firstConstValId);
-
     // Evaluate AIR function constants (@...MTL_FC_INIT_*) and _GLOBAL__sub_I_* static initializers
-    // on the CPU before CFG planning so invariant _FC_* switches can be folded cleanly and exact
-    // values are stored into module-global OpVariables.
+    // BEFORE mapping function parameters so dynamic !"air.location_index" and
+    // !"air.function_constant" predicates resolve to the exact Metal binding slots!
+    uint32_t modConstStart = static_cast<uint32_t>(mod.globals.size() + mod.functions.size());
     std::unordered_map<uint32_t, uint32_t> fcGlobalValues;
     std::unordered_map<uint32_t, uint32_t> fcGlobalBits;
     std::unordered_set<uint32_t>           fcGlobalDefined;
@@ -2155,6 +1939,12 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                     uint32_t vid = startId + static_cast<uint32_t>(i);
                     const auto &c = cs[i];
                     const LlvmType *ct = (c.typeId < mod.types.size()) ? &mod.types[c.typeId] : nullptr;
+                    if (c.isCastAlias) {
+                        ptrAlias[vid] = c.castSrcId;
+                        valMap[vid]   = 0U;
+                        valBits[vid]  = 32U;
+                        continue;
+                    }
                     if (c.isNull || c.isUndef) {
                         valMap[vid] = 0U;
                     } else if (ct && ct->kind == LlvmTypeKind::Float) {
@@ -2338,6 +2128,259 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
             }
         }
     }
+
+    // Map function parameters (metadata-first with fallback)
+    std::unordered_set<uint32_t> usedDescBindings;
+    uint32_t nextBufFallback = (opts.stage == NvAirStage::Fragment) ? 128U : 0U;
+    uint32_t nextLocFallback = 0U;
+    for (const auto &am : targetFn->airParams) {
+        if (am.kind == AirParamKind::VertexInput || am.kind == AirParamKind::StageIn) {
+            if (am.locationIndex >= nextLocFallback) nextLocFallback = am.locationIndex + 1U;
+        }
+    }
+    std::vector<std::pair<uint32_t, AirParamKind>> pendingBuiltinArgLoads;
+    std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pendingInputVarLoads; // valId, inputVarId, spvTy
+
+    uint32_t specLsX = 0U, specLsY = 0U, specLsZ = 0U, specWgVec = 0U;
+    if (opts.stage == NvAirStage::Compute) {
+        specLsX = spv.allocId();
+        specLsY = spv.allocId();
+        specLsZ = spv.allocId();
+        specWgVec = spv.allocId();
+        spv.emit(spv::OpDecorate, {specLsX, spv::DecorationSpecId, 0U}, spv.decorations);
+        spv.emit(spv::OpDecorate, {specLsY, spv::DecorationSpecId, 1U}, spv.decorations);
+        spv.emit(spv::OpDecorate, {specLsZ, spv::DecorationSpecId, 2U}, spv.decorations);
+        spv.emit(spv::OpSpecConstant, {uintTy, specLsX, opts.localSizeX}, spv.typesConstsVars);
+        spv.emit(spv::OpSpecConstant, {uintTy, specLsY, opts.localSizeY}, spv.typesConstsVars);
+        spv.emit(spv::OpSpecConstant, {uintTy, specLsZ, opts.localSizeZ}, spv.typesConstsVars);
+        spv.emit(spv::OpSpecConstantComposite, {v3u32Ty, specWgVec, specLsX, specLsY, specLsZ}, spv.typesConstsVars);
+        spv.emit(spv::OpDecorate, {specWgVec, spv::DecorationBuiltIn, spv::BuiltInWorkgroupSize}, spv.decorations);
+    }
+
+    if (targetFn->typeId < mod.types.size() && mod.types[targetFn->typeId].kind == LlvmTypeKind::Function) {
+        const auto &ptys = mod.types[targetFn->typeId].paramTypes;
+        for (size_t i = 0; i < ptys.size(); ++i) {
+            uint32_t valId = targetFn->firstArgValId + static_cast<uint32_t>(i);
+            uint32_t ptId  = ptys[i];
+            const LlvmType *lt = (ptId < mod.types.size()) ? &mod.types[ptId] : nullptr;
+            auto itMeta = metaByArg.find(static_cast<uint32_t>(i));
+
+            AirParamKind kind = AirParamKind::Unknown;
+            uint32_t locIdx = 0;
+            bool fcActive = true;
+            if (itMeta != metaByArg.end()) {
+                kind   = itMeta->second.kind;
+                locIdx = itMeta->second.locationIndex;
+                if (itMeta->second.fcPredGlobalValId != 0U) {
+                    auto itP = fcGlobalValues.find(itMeta->second.fcPredGlobalValId);
+                    fcActive = (itP != fcGlobalValues.end() && itP->second != 0U);
+                }
+                if (itMeta->second.locationGlobalValId != 0U) {
+                    auto itL = fcGlobalValues.find(itMeta->second.locationGlobalValId);
+                    if (itL != fcGlobalValues.end()) locIdx = itL->second;
+                }
+            } else if (lt && lt->kind == LlvmTypeKind::Ptr) {
+                kind   = AirParamKind::Buffer;
+                locIdx = nextBufFallback;
+            } else if (opts.stage == NvAirStage::Compute) {
+                kind = AirParamKind::ThreadPosInGrid;
+            } else {
+                kind   = AirParamKind::VertexInput;
+                locIdx = nextLocFallback++;
+            }
+
+            if (!fcActive) {
+                // Disabled by !"air.function_constant" predicate: do not allocate a descriptor binding.
+                valToSpv[valId]     = c0Id;
+                valToSpvType[valId] = uintTy;
+                continue;
+            }
+
+            if (kind == AirParamKind::Buffer) {
+                if (itMeta != metaByArg.end() && itMeta->second.addrSpace == 3U) {
+                    ensureWorkgroupTypes();
+                    uint32_t varId = spv.allocId();
+                    spv.emit(spv::OpVariable, {ptrWgArrTy, varId, spv::StorageClassWorkgroup}, spv.typesConstsVars);
+                    ptrMap[valId]       = {varId, c0Id, lt ? lt->elemType : 0U, false, true};
+                    valToSpv[valId]     = c0Id;
+                    valToSpvType[valId] = uintTy;
+                } else {
+                    uint32_t bind = (itMeta != metaByArg.end())
+                                        ? (((opts.stage == NvAirStage::Fragment) ? 128U : 0U) + locIdx)
+                                        : nextBufFallback++;
+                    uint32_t varId = spv.allocId();
+                    spv.emit(spv::OpVariable, {ptrSsboTy, varId, spv::StorageClassUniform}, spv.typesConstsVars);
+                    spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
+                    spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, bind}, spv.decorations);
+                    ptrMap[valId]       = {varId, c0Id, lt ? lt->elemType : 0U, false, false};
+                    valToSpv[valId]     = c0Id;
+                    valToSpvType[valId] = uintTy;
+                }
+            } else if (kind == AirParamKind::TextureSample || kind == AirParamKind::TextureRead) {
+                uint32_t bind = 256U + locIdx;
+                while (usedDescBindings.count(bind)) bind++;
+                usedDescBindings.insert(bind);
+                ensureImageTypes(true, false, true);
+                uint32_t varId = spv.allocId();
+                spv.emit(spv::OpVariable, {ptrImgSampledTy, varId, spv::StorageClassUniformConstant}, spv.typesConstsVars);
+                spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
+                spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, bind}, spv.decorations);
+                texMap[valId]       = varId;
+                texKindMap[valId]   = 1U;
+                valToSpv[valId]     = c0Id;
+                valToSpvType[valId] = uintTy;
+            } else if (kind == AirParamKind::TextureWrite) {
+                uint32_t bind = 512U + locIdx;
+                while (usedDescBindings.count(bind)) bind++;
+                usedDescBindings.insert(bind);
+                ensureImageTypes(false, true, false);
+                uint32_t varId = spv.allocId();
+                spv.emit(spv::OpVariable, {ptrImgStorageTy, varId, spv::StorageClassUniformConstant}, spv.typesConstsVars);
+                spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
+                spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, bind}, spv.decorations);
+                texMap[valId]       = varId;
+                texKindMap[valId]   = 2U;
+                valToSpv[valId]     = c0Id;
+                valToSpvType[valId] = uintTy;
+            } else if (kind == AirParamKind::Sampler) {
+                ensureImageTypes(false, false, true);
+                uint32_t varId = spv.allocId();
+                spv.emit(spv::OpVariable, {ptrSamplerTy, varId, spv::StorageClassUniformConstant}, spv.typesConstsVars);
+                spv.emit(spv::OpDecorate, {varId, spv::DecorationDescriptorSet, 0U}, spv.decorations);
+                spv.emit(spv::OpDecorate, {varId, spv::DecorationBinding, 384U + locIdx}, spv.decorations);
+                samplerMap[valId]   = varId;
+                valToSpv[valId]     = c0Id;
+                valToSpvType[valId] = uintTy;
+            } else if (kind == AirParamKind::ThreadPosInGrid) {
+                (void)getGlobalInvocationVar();
+                pendingBuiltinArgLoads.push_back({valId, kind});
+                valToSpvType[valId] = llvmTypeToSpv(ptId);
+            } else if (kind == AirParamKind::ThreadPosInGroup) {
+                (void)getLocalInvocationVar();
+                pendingBuiltinArgLoads.push_back({valId, kind});
+                valToSpvType[valId] = llvmTypeToSpv(ptId);
+            } else if (kind == AirParamKind::GroupPosInGrid) {
+                (void)getWorkgroupIdVar();
+                pendingBuiltinArgLoads.push_back({valId, kind});
+                valToSpvType[valId] = llvmTypeToSpv(ptId);
+            } else if (kind == AirParamKind::ThreadsPerGroup) {
+                uint32_t lx = specLsX ? specLsX : spv.allocId();
+                uint32_t ly = specLsY ? specLsY : spv.allocId();
+                uint32_t lvec = specWgVec ? specWgVec : spv.allocId();
+                if (!specLsX) {
+                    uint32_t lz = spv.allocId();
+                    spv.emit(spv::OpConstant, {uintTy, lx, opts.localSizeX}, spv.typesConstsVars);
+                    spv.emit(spv::OpConstant, {uintTy, ly, opts.localSizeY}, spv.typesConstsVars);
+                    spv.emit(spv::OpConstant, {uintTy, lz, opts.localSizeZ}, spv.typesConstsVars);
+                    spv.emit(spv::OpConstantComposite, {v3u32Ty, lvec, lx, ly, lz}, spv.typesConstsVars);
+                }
+                uint32_t wantTy = llvmTypeToSpv(ptId);
+                if (wantTy == v3u32Ty) {
+                    valToSpv[valId] = lvec;
+                    valToSpvType[valId] = v3u32Ty;
+                } else if (wantTy == v2u32Ty) {
+                    uint32_t v2 = spv.allocId();
+                    spv.emit(specWgVec ? spv::OpSpecConstantComposite : spv::OpConstantComposite,
+                             {v2u32Ty, v2, lx, ly}, spv.typesConstsVars);
+                    valToSpv[valId] = v2;
+                    valToSpvType[valId] = v2u32Ty;
+                } else {
+                    valToSpv[valId] = lx;
+                    valToSpvType[valId] = uintTy;
+                }
+            } else if (opts.stage == NvAirStage::Compute) {
+                uint32_t inTy = llvmTypeToSpv(ptId);
+                if (inTy == voidTy) inTy = uintTy;
+                valToSpv[valId]     = getNullConst(inTy);
+                valToSpvType[valId] = inTy;
+            } else if (kind == AirParamKind::VertexId) {
+                uint32_t vid = getVertexIndexVar();
+                pendingInputVarLoads.push_back({valId, vid, uintTy});
+                valToSpvType[valId] = uintTy;
+            } else if (kind == AirParamKind::InstanceId) {
+                uint32_t iid = getInstanceIndexVar();
+                pendingInputVarLoads.push_back({valId, iid, uintTy});
+                valToSpvType[valId] = uintTy;
+            } else if (kind == AirParamKind::FbFetch) {
+                uint32_t inTy = llvmTypeToSpv(ptId);
+                if (inTy == voidTy) inTy = v4f32Ty;
+                valToSpv[valId]     = getNullConst(inTy);
+                valToSpvType[valId] = inTy;
+            } else if (opts.stage == NvAirStage::Vertex && itMeta == metaByArg.end() && lt && lt->kind == LlvmTypeKind::Int) {
+                uint32_t bid = (!vertIdxVarId) ? getVertexIndexVar() : (!instIdxVarId ? getInstanceIndexVar() : 0U);
+                if (bid) {
+                    pendingInputVarLoads.push_back({valId, bid, uintTy});
+                } else {
+                    valToSpv[valId] = c0Id;
+                }
+                valToSpvType[valId] = uintTy;
+            } else if (opts.stage == NvAirStage::Fragment && kind == AirParamKind::Position) {
+                uint32_t fcv = getFragCoordVar();
+                pendingInputVarLoads.push_back({valId, fcv, v4f32Ty});
+                valToSpvType[valId] = v4f32Ty;
+            } else {
+                uint32_t inTy = llvmTypeToSpv(ptId);
+                if (inTy == voidTy) inTy = v4f32Ty;
+                uint32_t p = spv.allocId();
+                uint32_t iv = spv.allocId();
+                spv.emit(spv::OpTypePointer, {p, spv::StorageClassInput, inTy}, spv.typesConstsVars);
+                spv.emit(spv::OpVariable, {p, iv, spv::StorageClassInput}, spv.typesConstsVars);
+                if (opts.stage == NvAirStage::Fragment && inTy == boolTy) {
+                    // VUID-StandaloneSpirv-Input-07290: OpTypeBool Input requires a BuiltIn decoration.
+                    spv.emit(spv::OpDecorate, {iv, spv::DecorationBuiltIn, spv::BuiltInFrontFacing}, spv.decorations);
+                } else {
+                    spv.emit(spv::OpDecorate, {iv, spv::DecorationLocation, locIdx}, spv.decorations);
+                }
+                epIfaceVars.push_back(iv);
+                pendingInputVarLoads.push_back({valId, iv, inTy});
+                valToSpvType[valId] = inTy;
+            }
+        }
+    }
+
+    // Stage outputs (Vertex Position + VertexOutputs, or Fragment Color0)
+    struct StageOutSlot {
+        bool     isPosition {false};
+        uint32_t varId {0};
+        uint32_t spvTy {0};
+    };
+    std::vector<StageOutSlot> stageOuts;
+    if (opts.stage == NvAirStage::Vertex || opts.stage == NvAirStage::Fragment) {
+        if (!targetFn->airOutputs.empty()) {
+            for (const auto &ao : targetFn->airOutputs) {
+                uint32_t outTy = v4f32Ty;
+                if (ao.typeName == "float2") outTy = v2f32Ty;
+                else if (ao.typeName == "float3") outTy = v3f32Ty;
+                else if (ao.typeName == "float") outTy = f32Ty;
+                uint32_t p = spv.allocId();
+                uint32_t ov = spv.allocId();
+                spv.emit(spv::OpTypePointer, {p, spv::StorageClassOutput, outTy}, spv.typesConstsVars);
+                spv.emit(spv::OpVariable, {p, ov, spv::StorageClassOutput}, spv.typesConstsVars);
+                if (ao.kind == AirParamKind::Position) {
+                    spv.emit(spv::OpDecorate, {ov, spv::DecorationBuiltIn, spv::BuiltInPosition}, spv.decorations);
+                } else {
+                    spv.emit(spv::OpDecorate, {ov, spv::DecorationLocation, ao.locationIndex}, spv.decorations);
+                }
+                epIfaceVars.push_back(ov);
+                stageOuts.push_back({ao.kind == AirParamKind::Position, ov, outTy});
+            }
+        } else {
+            uint32_t p = spv.allocId();
+            uint32_t ov = spv.allocId();
+            spv.emit(spv::OpTypePointer, {p, spv::StorageClassOutput, v4f32Ty}, spv.typesConstsVars);
+            spv.emit(spv::OpVariable, {p, ov, spv::StorageClassOutput}, spv.typesConstsVars);
+            if (opts.stage == NvAirStage::Vertex) {
+                spv.emit(spv::OpDecorate, {ov, spv::DecorationBuiltIn, spv::BuiltInPosition}, spv.decorations);
+            } else {
+                spv.emit(spv::OpDecorate, {ov, spv::DecorationLocation, 0U}, spv.decorations);
+            }
+            epIfaceVars.push_back(ov);
+            stageOuts.push_back({opts.stage == NvAirStage::Vertex, ov, v4f32Ty});
+        }
+    }
+
+    materializeConsts(mod.modConsts, modConstStart);
+    materializeConsts(targetFn->consts, targetFn->firstConstValId);
 
     const std::string epName = targetFn->name.empty() ? "main" : targetFn->name;
     spv::ExecutionModel execModel = spv::ExecutionModelGLCompute;
@@ -3614,6 +3657,29 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> compositePairMap; // {vec4, status} for texture sample
     std::unordered_map<uint32_t, uint32_t> ptrToFuncVar;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> localGepField; // gepVal -> {baseAllocaPtr, fieldIdx}
+    struct AllocaArrayInfo {
+        uint32_t varId {0};
+        uint32_t elemSpvTy {0};
+        uint32_t ptrElemSpvTy {0};
+        uint32_t numElems {0};
+    };
+    struct AllocaArrayElem {
+        uint32_t varId {0};
+        uint32_t elemSpvTy {0};
+        uint32_t ptrElemSpvTy {0};
+        uint32_t idxSpvId {0};
+    };
+    std::unordered_map<uint32_t, AllocaArrayInfo> allocaArrInfo;
+    std::unordered_map<uint32_t, AllocaArrayElem> allocaArrElem;
+    std::unordered_map<uint32_t, uint32_t> ptrFuncElemCache; // elemSpvTy -> OpTypePointer Function elemSpvTy
+    auto getFuncElemPtrTy = [&](uint32_t elemTy) -> uint32_t {
+        auto it = ptrFuncElemCache.find(elemTy);
+        if (it != ptrFuncElemCache.end()) return it->second;
+        uint32_t pt = spv.allocId();
+        spv.emit(spv::OpTypePointer, {pt, spv::StorageClassFunction, elemTy}, spv.typesConstsVars);
+        ptrFuncElemCache[elemTy] = pt;
+        return pt;
+    };
     std::unordered_map<uint32_t, uint32_t> allocaTexVar;   // baseAllocaPtr -> sampled imgVar
     std::unordered_map<uint32_t, uint32_t> allocaSmpVar;   // baseAllocaPtr -> samplerVar
     std::unordered_map<uint32_t, uint32_t> allocaCoordVal; // baseAllocaPtr -> v2f32 SPIR-V id
@@ -3677,11 +3743,31 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
             // Emit ALLOCA as non-pointer scalar placeholder in valToSpv so pointer IDs never enter arithmetic/PHI ops
             for (const auto &inst : targetFn->insts) {
                 if (inst.opcode == 19 && inst.valueId != 0U) {
+                    const LlvmType *at = (inst.typeId < mod.types.size()) ? &mod.types[inst.typeId] : nullptr;
+                    if (at && at->kind == LlvmTypeKind::Array && at->numElems > 0U && at->numElems <= 64U) {
+                        uint32_t eSpv = llvmTypeToSpv(at->elemType);
+                        if (eSpv == voidTy) eSpv = uintTy;
+                        uint32_t lenId = spv.allocId();
+                        uint32_t arrTy = spv.allocId();
+                        uint32_t pArrTy = spv.allocId();
+                        uint32_t vId   = spv.allocId();
+                        spv.emit(spv::OpConstant, {uintTy, lenId, at->numElems}, spv.typesConstsVars);
+                        spv.emit(spv::OpTypeArray, {arrTy, eSpv, lenId}, spv.typesConstsVars);
+                        spv.emit(spv::OpTypePointer, {pArrTy, spv::StorageClassFunction, arrTy}, spv.typesConstsVars);
+                        spv.emit(spv::OpVariable, {pArrTy, vId, spv::StorageClassFunction}, spv.functions);
+                        uint32_t pEleTy = getFuncElemPtrTy(eSpv);
+                        valToSpv[inst.valueId]        = c0Id;
+                        valToSpvType[inst.valueId]    = uintTy;
+                        ptrMap[inst.valueId]          = {vId, c0Id, inst.typeId, true};
+                        ptrToFuncVar[inst.valueId]    = vId;
+                        ptrToFuncElemTy[inst.valueId] = eSpv;
+                        allocaArrInfo[inst.valueId]   = {vId, eSpv, pEleTy, at->numElems};
+                        continue;
+                    }
                     uint32_t elemSpv = llvmTypeToSpv(inst.typeId);
                     if (elemSpv == voidTy) elemSpv = uintTy;
-                    uint32_t pTy = spv.allocId();
+                    uint32_t pTy = getFuncElemPtrTy(elemSpv);
                     uint32_t vId = spv.allocId();
-                    spv.emit(spv::OpTypePointer, {pTy, spv::StorageClassFunction, elemSpv}, spv.typesConstsVars);
                     spv.emit(spv::OpVariable, {pTy, vId, spv::StorageClassFunction}, spv.functions);
                     valToSpv[inst.valueId]       = c0Id;
                     valToSpvType[inst.valueId]   = uintTy;
@@ -3880,6 +3966,8 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                 if (inst.subOp == 11 && ptrMap.count(inst.ops[0])) {
                     ptrMap[inst.valueId]       = ptrMap[inst.ops[0]];
                     if (ptrToFuncElemTy.count(inst.ops[0])) ptrToFuncElemTy[inst.valueId] = ptrToFuncElemTy[inst.ops[0]];
+                    if (allocaArrInfo.count(inst.ops[0])) allocaArrInfo[inst.valueId] = allocaArrInfo[inst.ops[0]];
+                    if (allocaArrElem.count(inst.ops[0])) allocaArrElem[inst.valueId] = allocaArrElem[inst.ops[0]];
                     valToSpv[inst.valueId]     = c0Id;
                     valToSpvType[inst.valueId] = uintTy;
                 } else {
@@ -3954,6 +4042,42 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                             spv.emit(spv::OpBitcast, {dstTy, res, src}, spv.functions);
                             valToSpv[inst.valueId]     = res;
                             valToSpvType[inst.valueId] = dstTy;
+                        } else if (srcTy == v2u32Ty && dstTy == v4f32Ty) { // <2 x i32> -> <4 x half> (lowered as v4f32)
+                            uint32_t u0  = spv.allocId();
+                            uint32_t u1  = spv.allocId();
+                            uint32_t h01 = spv.allocId();
+                            uint32_t h23 = spv.allocId();
+                            uint32_t res = spv.allocId();
+                            spv.emit(spv::OpCompositeExtract, {uintTy, u0, src, 0U}, spv.functions);
+                            spv.emit(spv::OpCompositeExtract, {uintTy, u1, src, 1U}, spv.functions);
+                            spv.emit(spv::OpExtInst, {v2f32Ty, h01, glslExt, static_cast<uint32_t>(GLSLstd450UnpackHalf2x16), u0}, spv.functions);
+                            spv.emit(spv::OpExtInst, {v2f32Ty, h23, glslExt, static_cast<uint32_t>(GLSLstd450UnpackHalf2x16), u1}, spv.functions);
+                            spv.emit(spv::OpVectorShuffle, {v4f32Ty, res, h01, h23, 0U, 1U, 2U, 3U}, spv.functions);
+                            valToSpv[inst.valueId]     = res;
+                            valToSpvType[inst.valueId] = v4f32Ty;
+                        } else if (srcTy == v4f32Ty && dstTy == v2u32Ty) { // <4 x half> (lowered as v4f32) -> <2 x i32>
+                            uint32_t h01 = spv.allocId();
+                            uint32_t h23 = spv.allocId();
+                            uint32_t u0  = spv.allocId();
+                            uint32_t u1  = spv.allocId();
+                            uint32_t res = spv.allocId();
+                            spv.emit(spv::OpVectorShuffle, {v2f32Ty, h01, src, src, 0U, 1U}, spv.functions);
+                            spv.emit(spv::OpVectorShuffle, {v2f32Ty, h23, src, src, 2U, 3U}, spv.functions);
+                            spv.emit(spv::OpExtInst, {uintTy, u0, glslExt, static_cast<uint32_t>(GLSLstd450PackHalf2x16), h01}, spv.functions);
+                            spv.emit(spv::OpExtInst, {uintTy, u1, glslExt, static_cast<uint32_t>(GLSLstd450PackHalf2x16), h23}, spv.functions);
+                            spv.emit(spv::OpCompositeConstruct, {v2u32Ty, res, u0, u1}, spv.functions);
+                            valToSpv[inst.valueId]     = res;
+                            valToSpvType[inst.valueId] = v2u32Ty;
+                        } else if (srcTy == uintTy && dstTy == v2f32Ty) { // i32 -> <2 x half>
+                            uint32_t res = spv.allocId();
+                            spv.emit(spv::OpExtInst, {v2f32Ty, res, glslExt, static_cast<uint32_t>(GLSLstd450UnpackHalf2x16), src}, spv.functions);
+                            valToSpv[inst.valueId]     = res;
+                            valToSpvType[inst.valueId] = v2f32Ty;
+                        } else if (srcTy == v2f32Ty && dstTy == uintTy) { // <2 x half> -> i32
+                            uint32_t res = spv.allocId();
+                            spv.emit(spv::OpExtInst, {uintTy, res, glslExt, static_cast<uint32_t>(GLSLstd450PackHalf2x16), src}, spv.functions);
+                            valToSpv[inst.valueId]     = res;
+                            valToSpvType[inst.valueId] = uintTy;
                         } else {
                             valToSpv[inst.valueId]     = getNullConst(dstTy);
                             valToSpvType[inst.valueId] = dstTy;
@@ -4168,7 +4292,7 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                         valToSpv[inst.valueId]     = res;
                         valToSpvType[inst.valueId] = eltTy;
                     } else {
-                        uint32_t ft = (inst.typeId != 0U) ? llvmTypeToSpv(inst.typeId) : f32Ty;
+                        uint32_t ft = (inst.typeId < mod.types.size()) ? llvmTypeToSpv(inst.typeId) : f32Ty;
                         valToSpv[inst.valueId]     = getNullConst(ft);
                         valToSpvType[inst.valueId] = ft;
                     }
@@ -4277,6 +4401,18 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                                             : 0U;
                         uint32_t rootPtr = localGepField.count(basePtrId) ? localGepField[basePtrId].first : basePtrId;
                         localGepField[inst.valueId] = {rootPtr, fIdx};
+                        auto itArr = allocaArrInfo.find(basePtrId);
+                        if (itArr != allocaArrInfo.end() && inst.ops.size() >= 3) {
+                            uint32_t idxSpv = getValOrZero(inst.ops[2], uintTy);
+                            allocaArrElem[inst.valueId] = {
+                                itArr->second.varId,
+                                itArr->second.elemSpvTy,
+                                itArr->second.ptrElemSpvTy,
+                                idxSpv
+                            };
+                        } else if (allocaArrElem.count(basePtrId)) {
+                            allocaArrElem[inst.valueId] = allocaArrElem[basePtrId];
+                        }
                     }
                     ptrMap[inst.valueId]       = outPtr;
                     valToSpv[inst.valueId]     = curWord;
@@ -4289,11 +4425,59 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                 if (itPtr != ptrMap.end()) {
                     const SpvPtrInfo &p = itPtr->second;
                     if (p.isLocalVar) {
-                        uint32_t localElem = ptrToFuncElemTy.count(inst.ops[0]) ? ptrToFuncElemTy[inst.ops[0]] : resSpvTy;
-                        uint32_t ld = spv.allocId();
-                        spv.emit(spv::OpLoad, {localElem, ld, p.baseVar}, spv.functions);
-                        valToSpv[inst.valueId]     = ld;
-                        valToSpvType[inst.valueId] = localElem;
+                        auto itAE = allocaArrElem.find(inst.ops[0]);
+                        auto itAI = allocaArrInfo.find(inst.ops[0]);
+                        if (itAE != allocaArrElem.end()) {
+                            uint32_t ptrId = spv.allocId();
+                            uint32_t ld    = spv.allocId();
+                            spv.emit(spv::OpAccessChain, {itAE->second.ptrElemSpvTy, ptrId, itAE->second.varId, itAE->second.idxSpvId}, spv.functions);
+                            spv.emit(spv::OpLoad, {itAE->second.elemSpvTy, ld, ptrId}, spv.functions);
+                            if (resSpvTy != itAE->second.elemSpvTy &&
+                                spvBitWidth(resSpvTy) != 0U &&
+                                spvBitWidth(resSpvTy) == spvBitWidth(itAE->second.elemSpvTy) &&
+                                !isBoolSpvType(resSpvTy) && !isBoolSpvType(itAE->second.elemSpvTy)) {
+                                uint32_t bc = spv.allocId();
+                                spv.emit(spv::OpBitcast, {resSpvTy, bc, ld}, spv.functions);
+                                valToSpv[inst.valueId]     = bc;
+                                valToSpvType[inst.valueId] = resSpvTy;
+                            } else {
+                                valToSpv[inst.valueId]     = ld;
+                                valToSpvType[inst.valueId] = itAE->second.elemSpvTy;
+                            }
+                        } else if (itAI != allocaArrInfo.end()) {
+                            uint32_t ptrId = spv.allocId();
+                            uint32_t ld    = spv.allocId();
+                            spv.emit(spv::OpAccessChain, {itAI->second.ptrElemSpvTy, ptrId, itAI->second.varId, c0Id}, spv.functions);
+                            spv.emit(spv::OpLoad, {itAI->second.elemSpvTy, ld, ptrId}, spv.functions);
+                            if (resSpvTy != itAI->second.elemSpvTy &&
+                                spvBitWidth(resSpvTy) != 0U &&
+                                spvBitWidth(resSpvTy) == spvBitWidth(itAI->second.elemSpvTy) &&
+                                !isBoolSpvType(resSpvTy) && !isBoolSpvType(itAI->second.elemSpvTy)) {
+                                uint32_t bc = spv.allocId();
+                                spv.emit(spv::OpBitcast, {resSpvTy, bc, ld}, spv.functions);
+                                valToSpv[inst.valueId]     = bc;
+                                valToSpvType[inst.valueId] = resSpvTy;
+                            } else {
+                                valToSpv[inst.valueId]     = ld;
+                                valToSpvType[inst.valueId] = itAI->second.elemSpvTy;
+                            }
+                        } else {
+                            uint32_t localElem = ptrToFuncElemTy.count(inst.ops[0]) ? ptrToFuncElemTy[inst.ops[0]] : resSpvTy;
+                            uint32_t ld = spv.allocId();
+                            spv.emit(spv::OpLoad, {localElem, ld, p.baseVar}, spv.functions);
+                            if (resSpvTy != localElem &&
+                                spvBitWidth(resSpvTy) != 0U &&
+                                spvBitWidth(resSpvTy) == spvBitWidth(localElem) &&
+                                !isBoolSpvType(resSpvTy) && !isBoolSpvType(localElem)) {
+                                uint32_t bc = spv.allocId();
+                                spv.emit(spv::OpBitcast, {resSpvTy, bc, ld}, spv.functions);
+                                valToSpv[inst.valueId]     = bc;
+                                valToSpvType[inst.valueId] = resSpvTy;
+                            } else {
+                                valToSpv[inst.valueId]     = ld;
+                                valToSpvType[inst.valueId] = localElem;
+                            }
+                        }
                     } else {
                         uint32_t sc = uintTy, cnt = 1;
                         getElemTypeAndCount(resSpvTy, sc, cnt);
@@ -4350,8 +4534,20 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                         if (texMap.count(inst.ops[1])) allocaTexVar[rootPtr] = texMap[inst.ops[1]];
                         if (samplerMap.count(inst.ops[1])) allocaSmpVar[rootPtr] = samplerMap[inst.ops[1]];
                         if (valTy == v2f32Ty) allocaCoordVal[rootPtr] = val;
-                        uint32_t localElem = ptrToFuncElemTy.count(inst.ops[0]) ? ptrToFuncElemTy[inst.ops[0]] : valTy;
-                        spv.emit(spv::OpStore, {p.baseVar, coerceVal(inst.ops[1], localElem)}, spv.functions);
+                        auto itAE = allocaArrElem.find(inst.ops[0]);
+                        auto itAI = allocaArrInfo.find(inst.ops[0]);
+                        if (itAE != allocaArrElem.end()) {
+                            uint32_t ptrId = spv.allocId();
+                            spv.emit(spv::OpAccessChain, {itAE->second.ptrElemSpvTy, ptrId, itAE->second.varId, itAE->second.idxSpvId}, spv.functions);
+                            spv.emit(spv::OpStore, {ptrId, coerceVal(inst.ops[1], itAE->second.elemSpvTy)}, spv.functions);
+                        } else if (itAI != allocaArrInfo.end()) {
+                            uint32_t ptrId = spv.allocId();
+                            spv.emit(spv::OpAccessChain, {itAI->second.ptrElemSpvTy, ptrId, itAI->second.varId, c0Id}, spv.functions);
+                            spv.emit(spv::OpStore, {ptrId, coerceVal(inst.ops[1], itAI->second.elemSpvTy)}, spv.functions);
+                        } else {
+                            uint32_t localElem = ptrToFuncElemTy.count(inst.ops[0]) ? ptrToFuncElemTy[inst.ops[0]] : valTy;
+                            spv.emit(spv::OpStore, {p.baseVar, coerceVal(inst.ops[1], localElem)}, spv.functions);
+                        }
                     } else {
                         uint32_t sc = uintTy, cnt = 1;
                         getElemTypeAndCount(valTy, sc, cnt);
@@ -4396,7 +4592,7 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                 }
             } else if (inst.opcode == 34) { // CALL
                 const std::string &cname = fnProtoNames[inst.extra];
-                uint32_t retTy = inst.typeId ? llvmTypeToSpv(inst.typeId) : voidTy;
+                uint32_t retTy = (inst.typeId < mod.types.size()) ? llvmTypeToSpv(inst.typeId) : voidTy;
                 auto emitGlslUnary = [&](GLSLstd450 gop, uint32_t argIdx) {
                     uint32_t ty = (retTy != voidTy) ? retTy : f32Ty;
                     uint32_t x  = coerceVal(inst.ops[argIdx], ty);

@@ -1871,9 +1871,21 @@ std::shared_ptr<NvMtlDevice> NvMtlDevice::createDefault(const char *vulkanLibOve
         }
     }
 
+    VkPhysicalDeviceFeatures availFeatures {};
+    VkPhysicalDeviceFeatures enabledFeatures {};
+    auto pfnGetFeats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+        dev->api_.vkGetInstanceProcAddr(dev->instance_, "vkGetPhysicalDeviceFeatures"));
+    if (pfnGetFeats) {
+        pfnGetFeats(dev->phys_, &availFeatures);
+        enabledFeatures.shaderStorageImageExtendedFormats    = availFeatures.shaderStorageImageExtendedFormats;
+        enabledFeatures.shaderStorageImageReadWithoutFormat  = availFeatures.shaderStorageImageReadWithoutFormat;
+        enabledFeatures.shaderStorageImageWriteWithoutFormat = availFeatures.shaderStorageImageWriteWithoutFormat;
+    }
+
     VkDeviceCreateInfo dci {
         VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &dqci, 0, nullptr,
-        static_cast<uint32_t>(enabledExts.size()), enabledExts.empty() ? nullptr : enabledExts.data(), nullptr};
+        static_cast<uint32_t>(enabledExts.size()), enabledExts.empty() ? nullptr : enabledExts.data(),
+        pfnGetFeats ? &enabledFeatures : nullptr};
     if (dev->api_.vkCreateDevice(dev->phys_, &dci, nullptr, &dev->device_) != VK_SUCCESS) {
         if (dev->hasExtMemFd_) {
             // Retry without optional external memory extensions
