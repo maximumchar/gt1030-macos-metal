@@ -2809,7 +2809,7 @@ static VkFormat toVkAnyPixelFormat(MTLPixelFormat fmt) {
     //   buf0 + 16 : float4x4 transform (64 B)
     //   buf0 + 80 : sequential 16-byte uniform params for generator/filter nodes
     NvAirStitchGraphSpec spec;
-    spec.outputFnName             = "ci_iff_kernel";
+    spec.outputFnName             = "ciKernelMain";
     spec.outputStage              = NvAirStage::Compute;
     spec.preserveResourceBindings = true;
 
