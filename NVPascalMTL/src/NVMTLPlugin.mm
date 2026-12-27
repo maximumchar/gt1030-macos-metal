@@ -2464,7 +2464,8 @@ static VkFormat toVkAnyPixelFormat(MTLPixelFormat fmt) {
     size_t surfStride = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane);
     uint32_t importedRowBytes = 0;
     std::shared_ptr<NvMtlBuffer> zeroCopyBuf;
-    if (plane == 0U && surfId != 0U && surfStride >= rowBytes && (surfStride % bpp) == 0U) {
+    const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
+    if (plane == 0U && planeCount <= 1U && surfId != 0U && surfStride >= rowBytes && (surfStride % bpp) == 0U) {
         zeroCopyBuf = _dev->importIOSurfaceBuffer(surfId, surfStride * static_cast<size_t>(h), &importedRowBytes);
     }
     if (zeroCopyBuf) {

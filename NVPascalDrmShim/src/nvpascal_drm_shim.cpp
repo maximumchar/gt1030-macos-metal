@@ -633,6 +633,31 @@ int handleGemNew(ShimDevice *dev, struct drm_nouveau_gem_new *gn) {
     return 0;
 }
 
+int handleGemInfo(ShimDevice *dev, struct drm_nouveau_gem_info *info) {
+    if (!dev || !info || info->handle == 0) {
+        return setErr(EINVAL);
+    }
+
+    ShimBoInfo bo {};
+    {
+        std::lock_guard<std::mutex> lk(dev->mu);
+        auto it = dev->bos.find(info->handle);
+        if (it == dev->bos.end()) {
+            return setErr(ENOENT);
+        }
+        bo = it->second;
+    }
+
+    info->handle     = bo.handle;
+    info->domain     = bo.domain | NOUVEAU_GEM_DOMAIN_MAPPABLE | NOUVEAU_GEM_DOMAIN_COHERENT;
+    info->size       = bo.size;
+    info->offset     = 0;
+    info->map_handle = bo.mapHandle;
+    info->tile_mode  = 0;
+    info->tile_flags = 0;
+    return 0;
+}
+
 int handleVmBind(ShimDevice *dev, struct drm_nouveau_vm_bind *vb) {
     if (!vb || dev->vmHandle == 0) {
         return setErr(EINVAL);
@@ -1158,6 +1183,8 @@ int drmCommandWriteRead(int fd, unsigned long drmCommandIndex, void *data, unsig
         return handleVmBind(dev.get(), static_cast<struct drm_nouveau_vm_bind *>(data));
     case DRM_NOUVEAU_GEM_NEW:
         return handleGemNew(dev.get(), static_cast<struct drm_nouveau_gem_new *>(data));
+    case DRM_NOUVEAU_GEM_INFO:
+        return handleGemInfo(dev.get(), static_cast<struct drm_nouveau_gem_info *>(data));
     case DRM_NOUVEAU_GEM_CPU_PREP:
     case DRM_NOUVEAU_GEM_CPU_FINI:
         return 0;

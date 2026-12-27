@@ -1,17 +1,214 @@
 #include "NVPascalVkMetal.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fstream>
 #include <libgen.h>
 #include <os/log.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 
 namespace {
+
+constexpr size_t kBufferSlabBytes = 4ULL * 1024ULL * 1024ULL;
+
+static std::string nvCacheBaseDir() {
+    if (const char *home = getenv("HOME");
+        home && home[0] != '\0' &&
+        std::strcmp(home, "/var/empty") != 0 &&
+        std::strncmp(home, "/var/empty/", 11) != 0) {
+        return std::string(home) + "/Library/Caches/NVMTLDriver";
+    }
+    if (const char *tmp = getenv("TMPDIR"); tmp && tmp[0] != '\0') {
+        return std::string(tmp) + "/NVMTLDriver";
+    }
+    return {};
+}
+
+static void nvEnsureDirRecursive(const std::string &dir) {
+    if (dir.empty()) return;
+    std::string cur;
+    cur.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' && cur.size() > 1) {
+            (void)mkdir(cur.c_str(), 0755);
+        }
+    }
+    (void)mkdir(dir.c_str(), 0755);
+}
+
+struct NvFnv128 {
+    uint64_t h1 {0xcbf29ce484222325ULL};
+    uint64_t h2 {0x84222325cbf29ce4ULL};
+    void update(const void *data, size_t len) {
+        const auto *p = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h1 ^= static_cast<uint64_t>(p[i]);
+            h1 *= 0x100000001b3ULL;
+            h2 ^= static_cast<uint64_t>(p[i]) ^ 0x9eU;
+            h2 *= 0x100000001f7ULL;
+        }
+    }
+    template <typename T>
+    void updateVal(const T &v) {
+        update(&v, sizeof(T));
+    }
+    void updateStr(const std::string &s) {
+        uint64_t n = static_cast<uint64_t>(s.size());
+        updateVal(n);
+        if (!s.empty()) update(s.data(), s.size());
+    }
+    std::string hex() const {
+        char buf[33];
+        std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                      static_cast<unsigned long long>(h1),
+                      static_cast<unsigned long long>(h2));
+        return std::string(buf, 32);
+    }
+};
+
+static std::string nvSpirvDiskCachePath(NvAirStage targetStage,
+                                        const std::string &name,
+                                        const std::vector<uint8_t> &bitcode,
+                                        const std::vector<NvAirFuncConstValue> &funcConsts,
+                                        std::string *outDir = nullptr) {
+    if (const char *dis = getenv("NVMTL_NO_SPIRV_CACHE"); dis && dis[0] == '1') {
+        return {};
+    }
+    std::string base = nvCacheBaseDir();
+    if (base.empty()) return {};
+    std::string dir = base + "/spirv_v1";
+    if (outDir) *outDir = dir;
+
+    NvFnv128 h;
+    static const char kVerTag[] = "nvair_v22s_1";
+    h.update(kVerTag, sizeof(kVerTag) - 1);
+    uint32_t st = static_cast<uint32_t>(targetStage);
+    h.updateVal(st);
+    h.updateStr(name);
+    uint64_t bcSz = static_cast<uint64_t>(bitcode.size());
+    h.updateVal(bcSz);
+    if (!bitcode.empty()) h.update(bitcode.data(), bitcode.size());
+
+    std::vector<size_t> order(funcConsts.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const auto &fa = funcConsts[a];
+        const auto &fb = funcConsts[b];
+        if (fa.byName != fb.byName) return fa.byName < fb.byName;
+        if (fa.index != fb.index) return fa.index < fb.index;
+        return fa.name < fb.name;
+    });
+    uint64_t fcCount = static_cast<uint64_t>(order.size());
+    h.updateVal(fcCount);
+    for (size_t idx : order) {
+        const auto &fc = funcConsts[idx];
+        uint8_t bn = fc.byName ? 1U : 0U;
+        h.updateVal(bn);
+        h.updateVal(fc.index);
+        h.updateStr(fc.name);
+        h.updateVal(fc.dataType);
+        uint64_t bsz = static_cast<uint64_t>(fc.bytes.size());
+        h.updateVal(bsz);
+        if (!fc.bytes.empty()) h.update(fc.bytes.data(), fc.bytes.size());
+    }
+    return dir + "/" + h.hex() + ".spv";
+}
+
+static bool nvLoadSpirvDiskCache(const std::string &path, std::vector<uint32_t> &outSpirv) {
+    if (path.empty()) return false;
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.good()) return false;
+    std::streamsize sz = ifs.tellg();
+    constexpr std::streamsize kMaxSpvBytes = 16 * 1024 * 1024;
+    if (sz < 20 || (sz % 4) != 0 || sz > kMaxSpvBytes) return false;
+    std::vector<uint32_t> words(static_cast<size_t>(sz / 4));
+    ifs.seekg(0, std::ios::beg);
+    if (!ifs.read(reinterpret_cast<char *>(words.data()), sz)) return false;
+    if (words[0] != 0x07230203U) return false; // spv::MagicNumber
+    outSpirv = std::move(words);
+    return true;
+}
+
+static void nvPruneSpirvDiskCache(const std::string &dir) {
+    if (dir.empty()) return;
+    DIR *dp = opendir(dir.c_str());
+    if (!dp) return;
+    struct Entry {
+        std::string path;
+        time_t      mtime;
+        size_t      size;
+    };
+    std::vector<Entry> entries;
+    size_t totalBytes = 0;
+    while (struct dirent *de = readdir(dp)) {
+        const char *n = de->d_name;
+        size_t nlen = std::strlen(n);
+        if (nlen < 5 || std::strcmp(n + nlen - 4, ".spv") != 0) continue;
+        std::string full = dir + "/" + n;
+        struct stat st {};
+        if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        size_t fsz = (st.st_size > 0) ? static_cast<size_t>(st.st_size) : 0U;
+        totalBytes += fsz;
+        entries.push_back({std::move(full), st.st_mtime, fsz});
+    }
+    closedir(dp);
+    constexpr size_t kMaxFiles = 512U;
+    constexpr size_t kMaxBytes = 64ULL * 1024ULL * 1024ULL;
+    if (entries.size() <= kMaxFiles && totalBytes <= kMaxBytes) return;
+    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+        return a.mtime < b.mtime;
+    });
+    size_t count = entries.size();
+    for (const auto &e : entries) {
+        if (count <= kMaxFiles && totalBytes <= kMaxBytes) break;
+        if (unlink(e.path.c_str()) == 0) {
+            --count;
+            totalBytes = (totalBytes > e.size) ? (totalBytes - e.size) : 0U;
+        }
+    }
+}
+
+static void nvSaveSpirvDiskCache(const std::string &dir,
+                                 const std::string &path,
+                                 const std::vector<uint32_t> &spirv) {
+    if (dir.empty() || path.empty() || spirv.size() < 5 || spirv[0] != 0x07230203U) return;
+    nvEnsureDirRecursive(dir);
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    std::string tmpPath = path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(tid);
+    size_t nbytes = spirv.size() * sizeof(uint32_t);
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!ofs.good()) return;
+        ofs.write(reinterpret_cast<const char *>(spirv.data()), static_cast<std::streamsize>(nbytes));
+        if (!ofs.good()) {
+            unlink(tmpPath.c_str());
+            return;
+        }
+    }
+    if (rename(tmpPath.c_str(), path.c_str()) != 0) {
+        unlink(tmpPath.c_str());
+        return;
+    }
+    static std::atomic<uint32_t> sSpvWrites {0U};
+    if ((sSpvWrites.fetch_add(1U, std::memory_order_relaxed) % 32U) == 31U) {
+        static std::mutex sPruneMu;
+        std::unique_lock<std::mutex> lk(sPruneMu, std::try_to_lock);
+        if (lk.owns_lock()) {
+            nvPruneSpirvDiskCache(dir);
+        }
+    }
+}
 
 static uint32_t vkFormatBytesPerPixel(VkFormat fmt) {
     switch (fmt) {
@@ -271,11 +468,22 @@ bool NvMtlFunction::compileForStage(NvAirStage targetStage,
         return nvTranslateStitchedGraphToSpirv(spec, outSpirv, errOut);
     }
     if (!bitcode_.empty()) {
+        std::string cacheDir;
+        std::string cachePath = nvSpirvDiskCachePath(targetStage, name_, bitcode_, funcConsts_, &cacheDir);
+        if (!cachePath.empty() && nvLoadSpirvDiskCache(cachePath, outSpirv)) {
+            return true;
+        }
         NvAirEntryOptions opts;
         opts.entryName  = name_;
         opts.stage      = targetStage;
         opts.funcConsts = funcConsts_;
-        return nvTranslateAirBitcodeToSpirv(bitcode_.data(), bitcode_.size(), opts, outSpirv, errOut);
+        if (!nvTranslateAirBitcodeToSpirv(bitcode_.data(), bitcode_.size(), opts, outSpirv, errOut)) {
+            return false;
+        }
+        if (!cachePath.empty()) {
+            nvSaveSpirvDiskCache(cacheDir, cachePath, outSpirv);
+        }
+        return true;
     }
     if (!spirv_.empty()) {
         outSpirv = spirv_;
@@ -404,13 +612,9 @@ std::shared_ptr<NvMtlFunction> NvMtlLibrary::functionWithName(const std::string 
                                 rawSlice_.data() + e.bitcodeOffset + e.bitcodeSize);
         }
 
-        NvAirEntryOptions opts;
-        opts.entryName  = e.name;
-        opts.stage      = fn->stage_;
-        opts.funcConsts = funcConsts;
         std::vector<uint32_t> spv;
         std::string localErr;
-        if (!nvTranslateAirBitcodeToSpirv(fn->bitcode_.data(), fn->bitcode_.size(), opts, spv, &localErr)) {
+        if (!fn->compileForStage(fn->stage_, spv, &localErr)) {
             if (fn->stage_ == NvAirStage::Visible || fn->stage_ == NvAirStage::Stitchable) {
                 // Visible/stitchable functions remain valid inputs for MTLStitchedLibraryDescriptor even if standalone lowering isn't needed yet.
                 if (funcConsts.empty()) functions_.push_back(fn);
@@ -1620,6 +1824,25 @@ void NvMtlDevice::savePipelineCache() {
     }
 }
 
+struct LazyCacheSaveCtx {
+    std::weak_ptr<NvMtlDevice> dev;
+};
+
+void NvMtlDevice::notePipelineCreated() {
+    uint32_t count = newPipelinesSinceSave_.fetch_add(1U, std::memory_order_relaxed) + 1U;
+    if (count < 8U) return;
+    if (cacheSaveScheduled_.exchange(true, std::memory_order_acq_rel)) return;
+    newPipelinesSinceSave_.store(0U, std::memory_order_relaxed);
+    auto *ctx = new LazyCacheSaveCtx{shared_from_this()};
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ctx, [](void *p) {
+        std::unique_ptr<LazyCacheSaveCtx> c(static_cast<LazyCacheSaveCtx *>(p));
+        auto dev = c->dev.lock();
+        if (!dev) return;
+        dev->cacheSaveScheduled_.store(false, std::memory_order_release);
+        dev->savePipelineCache();
+    });
+}
+
 NvMtlDevice::~NvMtlDevice() {
     {
         std::lock_guard<std::mutex> dlk(dummyMutex_);
@@ -1991,7 +2214,7 @@ bool NvMtlDevice::allocFromSlab(uint32_t memTypeIndex,
         if (tryAllocInSlab(s)) return true;
     }
 
-    constexpr size_t kSlabBytes = 4ULL * 1024ULL * 1024ULL;
+    constexpr size_t kSlabBytes = kBufferSlabBytes;
     auto slab = std::make_shared<NvMtlBufferSlab>();
     slab->memTypeIndex = memTypeIndex;
     slab->totalSize    = std::max<size_t>(kSlabBytes, allocSize);
@@ -2008,18 +2231,47 @@ bool NvMtlDevice::allocFromSlab(uint32_t memTypeIndex,
 
 void NvMtlDevice::freeToSlab(const std::shared_ptr<NvMtlBufferSlab> &slab, size_t offset, size_t allocSize) {
     if (!slab || allocSize == 0U) return;
-    std::lock_guard<std::mutex> lk(slabMutex_);
-    auto &fr = slab->freeRanges;
-    size_t pos = 0;
-    while (pos < fr.size() && fr[pos].offset < offset) ++pos;
-    fr.insert(fr.begin() + static_cast<ptrdiff_t>(pos), NvMtlBufferSlab::Range{offset, allocSize});
-    if (pos + 1 < fr.size() && fr[pos].offset + fr[pos].size == fr[pos + 1].offset) {
-        fr[pos].size += fr[pos + 1].size;
-        fr.erase(fr.begin() + static_cast<ptrdiff_t>(pos + 1));
+    std::shared_ptr<NvMtlBufferSlab> toFree;
+    {
+        std::lock_guard<std::mutex> lk(slabMutex_);
+        auto &fr = slab->freeRanges;
+        size_t pos = 0;
+        while (pos < fr.size() && fr[pos].offset < offset) ++pos;
+        fr.insert(fr.begin() + static_cast<ptrdiff_t>(pos), NvMtlBufferSlab::Range{offset, allocSize});
+        if (pos + 1 < fr.size() && fr[pos].offset + fr[pos].size == fr[pos + 1].offset) {
+            fr[pos].size += fr[pos + 1].size;
+            fr.erase(fr.begin() + static_cast<ptrdiff_t>(pos + 1));
+        }
+        if (pos > 0 && fr[pos - 1].offset + fr[pos - 1].size == fr[pos].offset) {
+            fr[pos - 1].size += fr[pos].size;
+            fr.erase(fr.begin() + static_cast<ptrdiff_t>(pos));
+        }
+        if (fr.size() == 1U && fr[0].offset == 0U && fr[0].size == slab->totalSize) {
+            bool reclaim = (slab->totalSize > kBufferSlabBytes);
+            if (!reclaim) {
+                for (const auto &other : slabs_) {
+                    if (other && other != slab && other->memTypeIndex == slab->memTypeIndex &&
+                        other->freeRanges.size() == 1U && other->freeRanges[0].offset == 0U &&
+                        other->freeRanges[0].size == other->totalSize) {
+                        reclaim = true;
+                        break;
+                    }
+                }
+            }
+            if (reclaim) {
+                auto it = std::find(slabs_.begin(), slabs_.end(), slab);
+                if (it != slabs_.end()) {
+                    toFree = *it;
+                    slabs_.erase(it);
+                }
+            }
+        }
     }
-    if (pos > 0 && fr[pos - 1].offset + fr[pos - 1].size == fr[pos].offset) {
-        fr[pos - 1].size += fr[pos].size;
-        fr.erase(fr.begin() + static_cast<ptrdiff_t>(pos));
+    if (toFree && toFree->memory != VK_NULL_HANDLE) {
+        if (toFree->mapped && api_.vkUnmapMemory) api_.vkUnmapMemory(device_, toFree->memory);
+        if (api_.vkFreeMemory) api_.vkFreeMemory(device_, toFree->memory, nullptr);
+        toFree->mapped = nullptr;
+        toFree->memory = VK_NULL_HANDLE;
     }
 }
 
@@ -2465,7 +2717,7 @@ std::shared_ptr<NvMtlComputePipeline> NvMtlDevice::newComputePipeline(const std:
         if (errOut) *errOut = "vkCreateComputePipelines failed";
         return nullptr;
     }
-    savePipelineCache();
+    notePipelineCreated();
     return pipe;
 }
 
@@ -2695,6 +2947,6 @@ std::shared_ptr<NvMtlRenderPipeline> NvMtlDevice::newRenderPipelineEx(const std:
         if (errOut) *errOut = "vkCreateGraphicsPipelines failed";
         return nullptr;
     }
-    savePipelineCache();
+    notePipelineCreated();
     return pipe;
 }

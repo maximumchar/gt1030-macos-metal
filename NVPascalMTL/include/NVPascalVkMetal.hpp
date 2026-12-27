@@ -152,7 +152,7 @@ public:
     }
     bool hasGpuData() const { return hasGpuData_; }
     bool needsIoUpload() const {
-        if (!ioStaging_ || !ioLoadCb_) return false;
+        if (!ioStaging_ || (!ioZeroCopy_ && !ioLoadCb_)) return false;
         // Our own GPU write + async IOSurface flush is newer than CPU IOSurface bytes;
         // never clobber the GPU image with an in-flight/stale IOSurface readback.
         if (pendingGpuFlushes_.load(std::memory_order_acquire) > 0U) return false;
@@ -723,6 +723,7 @@ public:
 private:
     void savePipelineCache();
     void loadPipelineCache();
+    void notePipelineCreated();
     uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags req) const;
     bool allocFromSlab(uint32_t memTypeIndex,
                        size_t align,
@@ -740,6 +741,8 @@ private:
     uint32_t                         qfIdx_ {0};
     VkPipelineCache                  pipelineCache_ {VK_NULL_HANDLE};
     std::string                      pipelineCachePath_;
+    std::atomic<uint32_t>            newPipelinesSinceSave_ {0U};
+    std::atomic<bool>                cacheSaveScheduled_ {false};
     VkPhysicalDeviceMemoryProperties memProps_ {};
     std::string                      devName_;
     uint32_t                         vendorId_ {0};
