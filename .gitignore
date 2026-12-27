@@ -1,0 +1,45 @@
+# Build artifacts
+**/build/
+*.o
+*.a
+*.dylib
+*.so
+*.kext/
+*.bundle/
+*.dSYM/
+*.zip
+*.tar.gz
+*.tgz
+
+# Proprietary / ToS-restricted / third-party files (NEVER commit)
+kdk/
+reverse engineer/
+revers engineer/
+NVPascalCore/firmware/
+NVPascalCore/NVPascalFirmware.cpp
+NVPascalMTL/m5_target_abi_24h241/
+mesa/
+build-mesa-clc/
+build-nvk-x86_64/
+m4_bundle/
+m4_deps/
+third_party/
+
+# Firmware / ROM / shader dumps / crash logs / local scratch
+*.rom
+*.bin
+*.metallib
+*.bc
+*.ll
+*.spv
+*.spvasm
+*.ips
+*.panic
+*.diag
+*.log
+scratch/
+.DS_Store
+__pycache__/
+*.pyc
+.env
+*.local
