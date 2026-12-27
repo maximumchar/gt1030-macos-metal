@@ -23,6 +23,7 @@ public:
         uint64_t     sizeBytes {0};
         uint64_t     vramPhys {0};
         uint64_t     bar1Offset {0};
+        bool         bar1Mapped {false};
         NVGartBuffer gart {};
     };
 

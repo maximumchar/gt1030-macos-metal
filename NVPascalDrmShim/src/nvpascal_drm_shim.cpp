@@ -593,7 +593,6 @@ int handleGemNew(ShimDevice *dev, struct drm_nouveau_gem_new *gn) {
     }
 
     uint32_t wantVram = (gn->info.domain & NOUVEAU_GEM_DOMAIN_VRAM) != 0;
-    uint32_t wantGart = (gn->info.domain & NOUVEAU_GEM_DOMAIN_GART) != 0;
 
     NVBoNewIn in {};
     in.sizeBytes  = gn->info.size;
@@ -604,7 +603,7 @@ int handleGemNew(ShimDevice *dev, struct drm_nouveau_gem_new *gn) {
     size_t outSize = sizeof(out);
     IOReturn ret = IOConnectCallStructMethod(dev->conn, kNvUcBoNew,
                                              &in, sizeof(in), &out, &outSize);
-    if (ret != kIOReturnSuccess && wantVram && wantGart) {
+    if (ret != kIOReturnSuccess && wantVram) {
         in.flags = kNvBoFlagGart;
         outSize  = sizeof(out);
         ret = IOConnectCallStructMethod(dev->conn, kNvUcBoNew,
@@ -617,7 +616,7 @@ int handleGemNew(ShimDevice *dev, struct drm_nouveau_gem_new *gn) {
     ShimBoInfo bo {};
     bo.handle    = out.boHandle;
     bo.size      = out.actualSize;
-    bo.domain    = (in.flags == kNvBoFlagVram) ? NOUVEAU_GEM_DOMAIN_VRAM : NOUVEAU_GEM_DOMAIN_GART;
+    bo.domain    = (out.flags & kNvBoFlagVram) ? NOUVEAU_GEM_DOMAIN_VRAM : NOUVEAU_GEM_DOMAIN_GART;
     bo.mapHandle = static_cast<uint64_t>(out.boHandle) << 12;
 
     {

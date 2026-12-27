@@ -125,6 +125,7 @@ struct NVBar1Manager {
     uint64_t         bar1Len {0};
     NVPascalGpuVmm   vmm {};
     NVRangeAllocator vaHeap {};
+    IOLock          *lock {nullptr};
 
     bool init(NVPascalCore &core);
     void destroy(NVPascalCore &core);

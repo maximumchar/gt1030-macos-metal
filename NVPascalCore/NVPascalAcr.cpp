@@ -1158,3 +1158,139 @@ bool nvPascalRunAcrBootstrap(NVPascalCore &core, NVSec2Queues &queuesOut) {
     core.setProperty("nv-acr-booted", true);
     return true;
 }
+
+bool nvRunPmuAcrUnload(NVPascalCore &core) {
+    constexpr uint32_t kPmuBase = 0x0010A000U;
+    constexpr int      kPmuRst  = 13;
+    constexpr uint64_t kAcrUnloadImgVa = 0x00200000ULL;
+
+    const NVPascalGp108Firmware &fw = nvGetGp108Firmware();
+    if (!fw.acrUcodeUnload.data || fw.acrUcodeUnload.size < sizeof(NvfwBinHdr) ||
+        !fw.acrUnloadBl.data || fw.acrUnloadBl.size < sizeof(NvfwBinHdr)) {
+        NV_LOG("PMU ACR unload: missing firmware blobs");
+        return false;
+    }
+
+    NvfwBinHdr uBinHdr {};
+    bcopy(fw.acrUcodeUnload.data, &uBinHdr, sizeof(uBinHdr));
+    if (uBinHdr.binMagic != 0x10DEU ||
+        uBinHdr.headerOffset + sizeof(NvfwHsHeader) > fw.acrUcodeUnload.size ||
+        uBinHdr.dataOffset + uBinHdr.dataSize > fw.acrUcodeUnload.size) {
+        NV_LOG("PMU ACR unload: invalid ucode_unload bin header (magic=0x%x)", uBinHdr.binMagic);
+        return false;
+    }
+    NvfwHsHeader hsHdr {};
+    bcopy(fw.acrUcodeUnload.data + uBinHdr.headerOffset, &hsHdr, sizeof(hsHdr));
+    if (hsHdr.hdrOffset + sizeof(NvfwHsLoadHeader) > fw.acrUcodeUnload.size ||
+        hsHdr.patchLoc + sizeof(uint32_t) > fw.acrUcodeUnload.size ||
+        hsHdr.patchSig + sizeof(uint32_t) > fw.acrUcodeUnload.size) {
+        NV_LOG("PMU ACR unload: invalid HS header bounds");
+        return false;
+    }
+    NvfwHsLoadHeader lhdr {};
+    bcopy(fw.acrUcodeUnload.data + hsHdr.hdrOffset, &lhdr, sizeof(lhdr));
+    const uint32_t patchLoc = readU32(fw.acrUcodeUnload.data + hsHdr.patchLoc);
+    const uint32_t patchSig = readU32(fw.acrUcodeUnload.data + hsHdr.patchSig);
+
+    NvfwBinHdr blBinHdr {};
+    bcopy(fw.acrUnloadBl.data, &blBinHdr, sizeof(blBinHdr));
+    if (blBinHdr.binMagic != 0x10DEU ||
+        blBinHdr.headerOffset + sizeof(NvfwBlDesc) > fw.acrUnloadBl.size ||
+        blBinHdr.dataOffset + blBinHdr.dataSize > fw.acrUnloadBl.size) {
+        NV_LOG("PMU ACR unload: invalid unload_bl bin header (magic=0x%x)", blBinHdr.binMagic);
+        return false;
+    }
+    NvfwBlDesc blDesc {};
+    bcopy(fw.acrUnloadBl.data + blBinHdr.headerOffset, &blDesc, sizeof(blDesc));
+
+    if (!falconReset(core, kPmuBase, kPmuRst)) {
+        NV_LOG("PMU ACR unload: falconReset failed");
+        return false;
+    }
+
+    const bool     isDebugFused = (core.regRead32(kPmuBase + FLCN_DEBUG_REG) & 0x00100000U) != 0U;
+    const uint32_t sigSrcOff    = (isDebugFused ? hsHdr.sigDbgOffset : hsHdr.sigProdOffset) + patchSig;
+    const uint32_t sigSize      = isDebugFused ? hsHdr.sigDbgSize : hsHdr.sigProdSize;
+    if ((patchLoc + sigSize) > uBinHdr.dataSize ||
+        (sigSrcOff + sigSize) > fw.acrUcodeUnload.size ||
+        (blDesc.codeOff + blDesc.codeSize) > blBinHdr.dataSize) {
+        NV_LOG("PMU ACR unload: firmware payload bounds invalid (loc=0x%x sigSz=0x%x dataSz=0x%x)",
+               patchLoc, sigSize, uBinHdr.dataSize);
+        return false;
+    }
+
+    const uint32_t imgAligned = alignUp(uBinHdr.dataSize, 4096U);
+    uint8_t *imgBuf = static_cast<uint8_t *>(IOMalloc(imgAligned));
+    if (!imgBuf) {
+        return false;
+    }
+    bzero(imgBuf, imgAligned);
+    bcopy(fw.acrUcodeUnload.data + uBinHdr.dataOffset, imgBuf, uBinHdr.dataSize);
+    if (sigSize > 0U) {
+        bcopy(fw.acrUcodeUnload.data + sigSrcOff, imgBuf + patchLoc, sigSize);
+    }
+
+    NVPascalGpuVmm vmm {};
+    if (!vmm.init(core, 0x10000000ULL, false)) {
+        IOFree(imgBuf, imgAligned);
+        NV_LOG("PMU ACR unload: VMM init failed");
+        return false;
+    }
+
+    const uint64_t imgPhys = core.vramAlloc(imgAligned, 4096ULL, false);
+    const bool mapped = (imgPhys != 0ULL) &&
+                        core.praminWriteBytes(imgPhys, imgBuf, imgAligned) &&
+                        vmm.mapContiguous4K(core, kAcrUnloadImgVa, imgPhys, imgAligned, 0U, true, true, true);
+    IOFree(imgBuf, imgAligned);
+    if (!mapped) {
+        if (imgPhys != 0ULL) core.vramFree(imgPhys, imgAligned);
+        vmm.destroy(core);
+        NV_LOG("PMU ACR unload: failed to map unload image");
+        return false;
+    }
+
+    bool ok = false;
+    if (falconBindInst(core, kPmuBase, vmm.instAddr)) {
+        const uint32_t hwcfg     = core.regRead32(kPmuBase + FLCN_HWCFG);
+        const uint32_t codeLimit = (hwcfg & 0x1FFU) << 8;
+        if (codeLimit >= blDesc.codeSize) {
+            falconLoadImem(core, kPmuBase,
+                           fw.acrUnloadBl.data + blBinHdr.dataOffset + blDesc.codeOff,
+                           blDesc.codeSize,
+                           codeLimit - blDesc.codeSize,
+                           static_cast<uint16_t>(blDesc.startTag),
+                           false);
+            FlcnBlDmemDescV2 hsBld {};
+            hsBld.ctxDma         = FALCON_DMAIDX_VIRT;
+            hsBld.codeDmaBase    = kAcrUnloadImgVa;
+            hsBld.nonSecCodeOff  = lhdr.nonSecCodeOff;
+            hsBld.nonSecCodeSize = lhdr.nonSecCodeSize;
+            hsBld.secCodeOff     = (lhdr.apps[0] + 0xFFU) & ~0xFFU;
+            hsBld.secCodeSize    = lhdr.apps[1];
+            hsBld.codeEntryPoint = 0U;
+            hsBld.dataDmaBase    = kAcrUnloadImgVa + lhdr.dataDmaBase;
+            hsBld.dataSize       = lhdr.dataSize;
+            falconWriteDmem(core, kPmuBase, &hsBld, sizeof(hsBld), 0U);
+
+            core.regWrite32(kPmuBase + FLCN_MAILBOX0, 0xCAFEBEEFU);
+            core.regWrite32(kPmuBase + FLCN_BOOTVEC, blDesc.startTag << 8);
+            core.regWrite32(kPmuBase + FLCN_CPUCTL, 0x2U);
+
+            if (core.regWaitMask32(kPmuBase + FLCN_CPUCTL, 0x10U, 0x10U, 500000U)) {
+                const uint32_t mbox0 = core.regRead32(kPmuBase + FLCN_MAILBOX0);
+                const uint32_t mbox1 = core.regRead32(kPmuBase + FLCN_MAILBOX1);
+                core.regWrite32(kPmuBase + FLCN_IRQSCLR, 0x10U);
+                NV_LOG("PMU ACR unload halted: MBOX0=0x%08x MBOX1=0x%08x", mbox0, mbox1);
+                ok = (mbox0 == 0U);
+            } else {
+                NV_LOG("PMU ACR unload timeout (CPUCTL=0x%08x MBOX0=0x%08x)",
+                       core.regRead32(kPmuBase + FLCN_CPUCTL),
+                       core.regRead32(kPmuBase + FLCN_MAILBOX0));
+            }
+        }
+    }
+
+    core.vramFree(imgPhys, imgAligned);
+    vmm.destroy(core);
+    return ok;
+}

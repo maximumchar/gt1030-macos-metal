@@ -8,6 +8,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include "NVPascalAcr.hpp"
 #include "NVPascalPmu.hpp"
 #include "NVPascalFifo.hpp"
@@ -117,6 +118,7 @@ public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
 
     // BAR0 MMIO Register Helpers
     uint32_t regRead32(uint32_t offset) const;
@@ -249,6 +251,7 @@ private:
     IOTimerEventSource     *fWatchdogTimer {nullptr};
     bool                    fBar1Bound {false};
     bool                    fFifoInitialized {false};
+    bool                    fSuspended {false};
 };
 
 #endif // NV_PASCAL_CORE_HPP

@@ -142,8 +142,9 @@ void NVPascalUserClient::cleanupClientResources() {
     for (uint32_t i = 1U; i < kMaxClientBos; ++i) {
         if (fBos[i].active) {
             if (fBos[i].flags & kNvBoFlagVram) {
-                if (fBos[i].bar1Offset != 0ULL || fBos[i].sizeBytes > 0ULL) {
+                if (fBos[i].bar1Mapped && fBos[i].sizeBytes > 0ULL) {
                     bar1.unmapVram(*fCore, fBos[i].bar1Offset, fBos[i].sizeBytes);
+                    fBos[i].bar1Mapped = false;
                 }
                 if (fBos[i].vramPhys != 0ULL) {
                     fCore->vramFree(fBos[i].vramPhys, fBos[i].sizeBytes);
@@ -198,11 +199,20 @@ IOReturn NVPascalUserClient::clientMemoryForType(UInt32 type,
         return kIOReturnNotFound;
     }
 
-    const ClientBo &bo = fBos[type];
+    ClientBo &bo = fBos[type];
     IOMemoryDescriptor *desc = nullptr;
     IOOptionBits mapOpts = 0;
 
     if (bo.flags & kNvBoFlagVram) {
+        if (!bo.bar1Mapped) {
+            uint64_t bar1Off = 0ULL;
+            if (!fCore->getBar1Manager().mapVram(*fCore, bo.vramPhys, bo.sizeBytes, bar1Off)) {
+                IOLockUnlock(fLock);
+                return kIOReturnNoSpace;
+            }
+            bo.bar1Offset = bar1Off;
+            bo.bar1Mapped = true;
+        }
         desc    = fCore->getBar1Manager().createUserMappingDescriptor(bo.bar1Offset, bo.sizeBytes);
         mapOpts = kIOMapWriteCombineCache;
     } else if (bo.gart.mem) {
@@ -347,19 +357,23 @@ IOReturn NVPascalUserClient::extBoNew(IOExternalMethodArguments *args) {
     newBo.sizeBytes = alignedSize;
 
     if (isVram) {
-        newBo.vramPhys = fCore->vramAlloc(alignedSize, align, true);
-        if (newBo.vramPhys == 0ULL) {
-            IOLockLock(fLock);
-            fBos[slot] = {};
-            IOLockUnlock(fLock);
-            return kIOReturnNoMemory;
+        constexpr uint64_t kVramReserveBytes = 32ULL * 1024ULL * 1024ULL;
+        const uint64_t avail = fCore->vramAvailableBytes();
+        if (avail >= alignedSize + kVramReserveBytes) {
+            newBo.vramPhys = fCore->vramAlloc(alignedSize, align, true);
         }
-        if (!fCore->getBar1Manager().mapVram(*fCore, newBo.vramPhys, alignedSize, newBo.bar1Offset)) {
-            fCore->vramFree(newBo.vramPhys, alignedSize);
-            IOLockLock(fLock);
-            fBos[slot] = {};
-            IOLockUnlock(fLock);
-            return kIOReturnNoSpace;
+        newBo.bar1Offset = 0ULL;
+        newBo.bar1Mapped = false;
+        if (newBo.vramPhys == 0ULL) {
+            // Transparently spill over to coherent GART when VRAM is full,
+            // fragmented, or below the 32 MB reserve.
+            newBo.flags = (in.flags & ~kNvBoFlagVram) | kNvBoFlagGart;
+            if (!newBo.gart.init(static_cast<size_t>(alignedSize), true)) {
+                IOLockLock(fLock);
+                fBos[slot] = {};
+                IOLockUnlock(fLock);
+                return kIOReturnNoMemory;
+            }
         }
     } else {
         if (!newBo.gart.init(static_cast<size_t>(alignedSize), true)) {
@@ -378,7 +392,7 @@ IOReturn NVPascalUserClient::extBoNew(IOExternalMethodArguments *args) {
     out.boHandle            = slot;
     out.flags               = newBo.flags;
     out.actualSize          = alignedSize;
-    out.gpuPhysOrBar1Offset = isVram ? newBo.bar1Offset : 0ULL;
+    out.gpuPhysOrBar1Offset = 0ULL;
 
     bcopy(&out, args->structureOutput, sizeof(out));
     args->structureOutputSize = sizeof(out);
@@ -405,7 +419,9 @@ IOReturn NVPascalUserClient::extBoClose(IOExternalMethodArguments *args) {
     IOLockUnlock(fLock);
 
     if (bo.flags & kNvBoFlagVram) {
-        fCore->getBar1Manager().unmapVram(*fCore, bo.bar1Offset, bo.sizeBytes);
+        if (bo.bar1Mapped && bo.sizeBytes > 0ULL) {
+            fCore->getBar1Manager().unmapVram(*fCore, bo.bar1Offset, bo.sizeBytes);
+        }
         if (bo.vramPhys != 0ULL) {
             fCore->vramFree(bo.vramPhys, bo.sizeBytes);
         }

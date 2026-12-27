@@ -1,4 +1,5 @@
 #include "NVPascalFifo.hpp"
+#include "NVPascalAcr.hpp"
 #include "NVPascalCore.hpp"
 #include "NVPascalFirmware.hpp"
 
@@ -1867,12 +1868,12 @@ void NVPascalFifo::handleInterrupt(NVPascalCore &core) {
 }
 
 bool NVPascalFifo::runPmuAcrUnload(NVPascalCore &core) {
-    const NVPascalGp108Firmware &fw = nvGetGp108Firmware();
-    if (!fw.acrUnloadBl.data || fw.acrUnloadBl.size < 0x500U ||
-        !fw.acrUcodeUnload.data || fw.acrUcodeUnload.size < 0xD00U) {
-        return false;
+    if (nvRunPmuAcrUnload(core)) {
+        NV_FIFO_LOG("PMU ACR ucode_unload succeeded");
+        return true;
     }
 
+    NV_FIFO_LOG("PMU ACR ucode_unload fallback: reset/scrub");
     // Put PMU cleanly into reset via NV_PMC_ENABLE BIT(13) before reload/teardown
     core.regMask32(kPmcEnable, 0x00002000U, 0x00000000U);
     IODelay(10);

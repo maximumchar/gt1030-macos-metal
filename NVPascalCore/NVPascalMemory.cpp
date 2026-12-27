@@ -821,6 +821,12 @@ static void logMmuFaultSnapshot(const NVPascalCore &core, const char *tag) {
 bool NVBar1Manager::init(NVPascalCore &core) {
     destroy(core);
 
+    lock = IOLockAlloc();
+    if (!lock) {
+        NV_MEM_LOG("ERROR: BAR1 IOLockAlloc failed");
+        return false;
+    }
+
     IOPCIDevice *pci = core.getPciDevice();
     if (!pci) {
         return false;
@@ -1047,6 +1053,10 @@ void NVBar1Manager::destroy(NVPascalCore &core) {
     bar1Virt = nullptr;
     bar1Mem  = nullptr;
     bar1Len  = 0ULL;
+    if (lock) {
+        IOLockFree(lock);
+        lock = nullptr;
+    }
 }
 
 static void logBar1PdeWalk(NVPascalCore &core, const NVPascalGpuVmm &vmm, uint64_t va) {
@@ -1083,15 +1093,18 @@ bool NVBar1Manager::mapVram(NVPascalCore &core,
                             uint64_t vramPhys,
                             uint64_t sizeBytes,
                             uint64_t &outBar1Offset) {
+    if (lock) IOLockLock(lock);
     static uint32_t sMapIdx = 0U;
     uint32_t callIdx        = sMapIdx++;
     uint64_t rounded        = alignUp64(sizeBytes, kPageSize4K);
     uint64_t offset         = 0ULL;
     if (!vaHeap.alloc(rounded, kPageSize4K, offset)) {
+        if (lock) IOLockUnlock(lock);
         return false;
     }
     if (!vmm.mapContiguous4K(core, offset, vramPhys, rounded, 0U, true, false, true)) {
         vaHeap.freeRange(offset, rounded);
+        if (lock) IOLockUnlock(lock);
         return false;
     }
     flush(core);
@@ -1122,14 +1135,17 @@ bool NVBar1Manager::mapVram(NVPascalCore &core,
         }
     }
     outBar1Offset = offset;
+    if (lock) IOLockUnlock(lock);
     return true;
 }
 
 void NVBar1Manager::unmapVram(NVPascalCore &core, uint64_t bar1Offset, uint64_t sizeBytes) {
+    if (lock) IOLockLock(lock);
     uint64_t rounded = alignUp64(sizeBytes, kPageSize4K);
     vmm.unmap4K(core, bar1Offset, rounded, true);
     flush(core);
     vaHeap.freeRange(bar1Offset, rounded);
+    if (lock) IOLockUnlock(lock);
 }
 
 bool NVBar1Manager::flush(const NVPascalCore &core) const {

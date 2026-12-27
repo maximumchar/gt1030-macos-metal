@@ -35,6 +35,7 @@ struct NVSec2Queues {
 // M2.3 bring-up routines: BAR2 MMU, WPR, SEC2 HS ACR, and SEC2 LS RTOS init
 bool nvPascalInitBar2Mmu(NVPascalCore &core, NVPascalVmm &bar2Vmm);
 bool nvPascalRunAcrBootstrap(NVPascalCore &core, NVSec2Queues &queuesOut);
+bool nvRunPmuAcrUnload(NVPascalCore &core);
 bool nvPascalSec2BootstrapFalcon(NVPascalCore &core,
                                  const NVSec2Queues &queues,
                                  uint8_t seqId,

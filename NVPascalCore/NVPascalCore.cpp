@@ -1185,8 +1185,44 @@ bool NVPascalCore::start(IOService *provider) {
 
     setProperty("nv-m2-stage", fMaxStage, 32);
     registerService();
+    static IOPMPowerState kNvPowerStates[2] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, kNvPowerStates, 2);
     NV_LOG("Core bring-up complete (stage=%u)", fMaxStage);
     return true;
+}
+
+IOReturn NVPascalCore::setPowerState(unsigned long powerStateOrdinal, IOService *) {
+    if (powerStateOrdinal == 0UL) {
+        if (!fSuspended) {
+            NV_LOG("PM suspend (state=0)");
+            if (fBar0Virt && fFifoInitialized) {
+                fFifo.disableHardwareInterrupts(*this);
+            }
+            fSuspended = true;
+        }
+        return kIOPMAckImplied;
+    }
+
+    if (fSuspended) {
+        NV_LOG("PM resume (state=%lu)", powerStateOrdinal);
+        if (fPciDevice) {
+            fPciDevice->setMemoryEnable(true);
+            fPciDevice->setBusMasterEnable(true);
+        }
+        const uint32_t boot0 = fBar0Virt ? regRead32(NV_PMC_BOOT_0) : 0xBADF5040U;
+        const uint32_t grSt  = fBar0Virt ? regRead32(NV_PGRAPH_STATUS) : 0xBADF5040U;
+        NV_LOG("PM resume probe: BOOT_0=0x%08x PGRAPH_STATUS=0x%08x", boot0, grSt);
+        if (fBar0Virt && fFifoInitialized && !isPriError(boot0)) {
+            fFifo.enableHardwareInterrupts(*this);
+        }
+        fSuspended = false;
+    }
+    return kIOPMAckImplied;
 }
 
 IOReturn NVPascalCore::callPlatformFunction(const OSSymbol *functionName,
@@ -1361,6 +1397,7 @@ void NVPascalCore::stop(IOService *provider) {
         }
     }
     releaseResources();
+    PMstop();
     super::stop(provider);
 }
 
