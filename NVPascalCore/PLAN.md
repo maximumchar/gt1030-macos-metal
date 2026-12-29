@@ -7,8 +7,31 @@
 > - Open/update/close corresponding **GitHub Issues** (linked to Milestones and the GitHub Projects board once the `project` OAuth scope is enabled via `gh auth refresh -s project`).
 > - If any upload/sync is expected to take more than ~1 minute, run it asynchronously in the background via `scripts/sync_github_large.sh` and check its log later rather than blocking.
 
-> **LATEST HANDOFF SNAPSHOT (2026-12-27 22:31 IST — RUN 22x: `WindowServer` LOGIN CRASH (`MPSImageIntegral` `sum_rgba_columns`) FIXED, `MPSImage` `1831/1836` + `280/280` SYSTEM METALLIBS LIVE):**
-> - **INSTALLED LIVE ON `<user>@<target-ip>` (Run 22x `NVMTLDriver.bundle` + Run 22v `NVPascalCore.kext`):**
+> **LATEST HANDOFF SNAPSHOT (2026-12-29 21:59 IST — RUN 22y: `RenderBox` `51/60 -> 58/60`, `MPSImage` `1831/1836 -> 1832/1836`, `libdrm` `MAP_FIXED|MAP_ANONYMOUS` OVERMAP CLEANUP, `CI solid red` `255,0,0,255`, 3-WORKER SOAK `30/30` LIVE):**
+> - **INSTALLED LIVE ON `<user>@<target-ip>` (Run 22y `NVMTLDriver.bundle` + Run 22v `NVPascalCore.kext`):**
+>   - **Run 22y (`NVPascalAir` + `NVPascalDrmShim` + `WindowServer` crash audit):**
+>     - **Target crash audit (Issue #3):** Decoded two post-22x `WindowServer` crashes (no GPU/MMU faults or TDRs in `dmesg`):
+>       1. `WindowServer-2026-12-27-223149.ips` (13s after 22x restart): `EXC_GUARD GUARD_TYPE_VIRT_MEMORY DEALLOC_GAP` at `0x180c2c000` in `IOSurfaceClientRelease -> IOConnectTrap1`.
+>       2. `WindowServer-2026-12-29-214347.ips` (during user login at `21:42`): `SIGSEGV KERN_INVALID_ADDRESS` (write) at `0x12958b000` in `SkyLight::rebuild_one_menu_bar -> memmove(0x12958b000, 0x1294ff000, 0x2d000)` (`1920x24 BGRA8` menu bar).
+>       - Note: `ScreenTimeAgent-2026-12-29-214351.ips` is unrelated (`SIGILL` Swift `_assertionFailure` in `DeviceActivity`).
+>       - Note: `boot-args` already cleaned up (`-v debug=0x144 keepsyms=1 kdp_match_name=en0 amfi_get_out_of_my_way=0x1`).
+>     - **Fixes applied & installed (`/Library/GPUBundles/NVMTLDriver.bundle`, backup `NVMTLDriver.bundle.bak22x`):**
+>       1. `NVPascalDrmShim/src/nvpascal_drm_shim.cpp` (`nvp_drm_mmap`): unmap and remove stale `g_mappedRegions` entry via `IOConnectUnmapMemory64` before `::mmap` when `MAP_FIXED | MAP_ANONYMOUS` overwrites an existing mapping (matches Mesa `nvkmd_nouveau_mem_overmap`).
+>       2. `NVPascalMTL/src/NVPascalAir.cpp`:
+>          - Added **single-exit loop normalization** pre-pass before `gatePass` (funnels multi-exit loops, including continue/latch exits, through a single bool-gated dispatcher block so `OpLoopMerge` is exact).
+>          - Added **post-`gatePass` small void-`Ret` cloning** (collapses `Br -> pureVoidRet` and duplicates clonable `<=8`-inst void-`Ret` blocks not targeted as loop exits, preserving `air.write_texture_2d` in `traceEdges_lines`).
+>          - Added **split-loop-header `isBreakToJoin` + trampoline fallback** and **outside-loop `OpKill` early-exit selection merge handling** (with trampoline even when `b` doesn't dominate `stayBB`).
+>          - Fixed C++ texture wrapper helper (`6sampleE` + `7samplerE`) to scan for the `v2f32Ty` UV coordinate operand instead of blindly taking `ops[2]` (`RenderBox` passes extra flags structs first).
+>       3. `NVPascalMTL/src/NVPascalVkMetal.cpp`: bumped SPIR-V disk cache version tag to `nvair_v22y_1`.
+>     - **Offline `spirv-val --target-env vulkan1.3` validation:**
+>       - `RenderBox` `default.metallib`: **`51/60 -> 58/60 PASS`** (all 4 struct-coord `OpImageSampleImplicitLod` bugs + 3/5 `OpKill` selection-exit bugs fixed; 2 remaining: `resolve_sample_fragment`, `uber_fragment`).
+>       - `MPSImage.framework/default.metallib`: **`1831/1836 -> 1832/1836 PASS`** (`ExtractFeaturePoints`, `compute_number_of_keypoints`, `compute_keypoint_row_cdf` fixed; 4 remaining: `traceEdges_lines`, `dogConv`, `MIBox_Transpose`, `image_rg_normalized_histogram_local_atomics_2x2`).
+>       - `ci_default.metallib`: **`59/59 PASS`**, `SkyLightShaders.air64.metallib`: **`36/36 PASS`**, `vt.metallib`: **`8/8 PASS`**, `mps_ray.metallib`: **`64/65 PASS`** (`raytraceKernel`), `mps_matrix.metallib`: **`88/158 PASS`** (70 early-return selection exits — future follow-up).
+>     - **Live verification on `<user>@<target-ip>`:**
+>       - `nv_full_metal_test 12/12`, `nv_fm2 12/12`, `nv_wg_test 256/256`, `nv_m3_test 5/5`, `nv_m5_live_test --system 5/5`, `nv_p3_live_test --system ALL PASS`, `nv_m5_system_ui_test 5/5` (`MTLCopyAllDevices count=2` warning only due to staged test harness loading both system+staged bundle).
+>       - New `/tmp/chk_daily_metal`: **`MPSImageIntegral`**, `MPSImageGaussianBlur r=4`, `MPSImageBox 5x5`, `MPSImageTranspose`, `MPSImageSobel`, `MPSImageLaplacian`, `MPSImageMedian 3x3`, `MPSImageAreaMax 3x3` all **`PASS`**, `CI 1920x24 BGRA8 menu-bar IOSurface loop` **`40/40 PASS`**, **`CI solid red center: R=255 G=0 B=0 A=255 PASS`**.
+>       - 3-worker parallel soak (10 rounds each of `chk_daily_metal` + `nv_p3_live_test --system` = 30 full rounds / 1,200 `1920x24` `IOSurface` cycles): **`30/30 PASS, 0 FAIL`**, `vram=1945/2048 MB` (no leak), `irqs=5195`, `faults=0`, `tdr=2` (exact 2 intentional TDRs from `nv_m3_test`), `WindowServer` PID `174` stable with zero new crashes.
+>     - **Open item / note:** `nvfb-hpd-connected=No` currently; user should test interactive GUI login on the updated bundle to confirm `rebuild_one_menu_bar` / `DEALLOC_GAP` stability (if either recurs, also audit `extBoImportIOSurface` sharing `IOSurface`'s `IOMemoryDescriptor` and add safe `nvp_drm_import_iosurface_fd` fd-matching).
 >   - **Run 22x (`WindowServer` login-loop crash fix, Issue #3):**
 >     - **Root cause:** Crash reports (`WindowServer-2026-12-27-2218{09,25}.ips`) showed `SIGABRT` in `SkyLight::desktop_window_effects_update -> MPSLibrary::MPSKey_Compile -> MTLReportFailure` (`MPSLibrary.mm:579`). `nv_air_validate` on `MPSImage.framework/default.metallib` (1,836 shaders) found `79` failures, and live `chk_mps_more` reproduced the exact crash in **`MPSImageIntegral` (`sum_rgba_columns`)**. Two bugs in `NVPascalMTL/src/NVPascalAir.cpp` caused 73/79 failures:
 >       1. **47x illegal back-edges / non-dominating selection merges (`sum_*`, `MPSImageMath_Arithmetic_*`):** `gatePass` excluded only `domFn(pickJ, u)` (not blocks forward-reachable from `pickJ` before `pickM`), required `domFn(d, x)` (forcing `pickD` out to `%97` and dragging early-return edges into inner guards), and didn't try all `candJs` with `candToJ.size() >= 2 && !candBypass.empty()`.

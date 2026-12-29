@@ -92,7 +92,7 @@ static std::string nvSpirvDiskCachePath(NvAirStage targetStage,
     if (outDir) *outDir = dir;
 
     NvFnv128 h;
-    static const char kVerTag[] = "nvair_v22x_1";
+    static const char kVerTag[] = "nvair_v22y_1";
     h.update(kVerTag, sizeof(kVerTag) - 1);
     uint32_t st = static_cast<uint32_t>(targetStage);
     h.updateVal(st);

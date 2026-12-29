@@ -2785,6 +2785,386 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
     valToSpvType[synFalseValId]  = boolTy;
     uint32_t nextSynValId        = 0x70000100U;
 
+    // Single-exit loop normalization pre-pass: if a natural loop has >= 2 distinct exit
+    // targets (including exits from its continue/latch block), funnel all exits through a
+    // single bool-gated dispatcher block right outside the loop so OpLoopMerge is exact.
+    for (int loopPass = 0; loopPass < 32; ++loopPass) {
+        std::vector<bool> reach(numBB, false);
+        {
+            std::vector<uint32_t> q = {0U};
+            reach[0] = true;
+            for (size_t h = 0; h < q.size(); ++h) {
+                uint32_t u = q[h];
+                auto push = [&](uint32_t v) { if (v < numBB && !reach[v]) { reach[v] = true; q.push_back(v); } };
+                if (bbTerm[u].kind == PlannedTerm::Br) push(bbTerm[u].tBB);
+                else if (bbTerm[u].kind == PlannedTerm::CondBr) { push(bbTerm[u].tBB); push(bbTerm[u].fBB); }
+            }
+        }
+        std::vector<uint32_t> rpo;
+        std::vector<uint32_t> rank(numBB, UINT32_MAX);
+        {
+            std::vector<uint8_t> vis(numBB, 0);
+            std::vector<uint32_t> po;
+            std::function<void(uint32_t)> dfs = [&](uint32_t u) {
+                if (u >= numBB || vis[u]) return;
+                vis[u] = 1;
+                if (bbTerm[u].kind == PlannedTerm::Br) dfs(bbTerm[u].tBB);
+                else if (bbTerm[u].kind == PlannedTerm::CondBr) { dfs(bbTerm[u].fBB); dfs(bbTerm[u].tBB); }
+                po.push_back(u);
+            };
+            dfs(0U);
+            rpo.assign(po.rbegin(), po.rend());
+            for (size_t i = 0; i < rpo.size(); ++i) rank[rpo[i]] = static_cast<uint32_t>(i);
+        }
+        const size_t wc = (numBB + 64U) / 64U;
+        std::vector<std::vector<uint32_t>> preds(numBB);
+        for (uint32_t b : rpo) {
+            if (bbTerm[b].kind == PlannedTerm::Br && bbTerm[b].tBB < numBB && reach[bbTerm[b].tBB]) {
+                preds[bbTerm[b].tBB].push_back(b);
+            } else if (bbTerm[b].kind == PlannedTerm::CondBr) {
+                if (bbTerm[b].tBB < numBB && reach[bbTerm[b].tBB]) preds[bbTerm[b].tBB].push_back(b);
+                if (bbTerm[b].fBB < numBB && bbTerm[b].fBB != bbTerm[b].tBB && reach[bbTerm[b].fBB]) {
+                    preds[bbTerm[b].fBB].push_back(b);
+                }
+            }
+        }
+        std::vector<std::vector<uint64_t>> dm(numBB, std::vector<uint64_t>(wc, ~0ULL));
+        std::fill(dm[0].begin(), dm[0].end(), 0ULL);
+        dm[0][0] = 1ULL;
+        for (int iter = 0; iter < 16; ++iter) {
+            bool ch = false;
+            for (size_t ri = 1; ri < rpo.size(); ++ri) {
+                uint32_t b = rpo[ri];
+                std::vector<uint64_t> cur(wc, ~0ULL);
+                bool anyP = false;
+                for (uint32_t p : preds[b]) {
+                    if (dm[p][p / 64U] == 0ULL && p != 0U) continue;
+                    anyP = true;
+                    for (size_t w = 0; w < wc; ++w) cur[w] &= dm[p][w];
+                }
+                if (!anyP) std::fill(cur.begin(), cur.end(), 0ULL);
+                cur[b / 64U] |= (1ULL << (b % 64U));
+                if (cur != dm[b]) { dm[b] = std::move(cur); ch = true; }
+            }
+            if (!ch) break;
+        }
+        auto domFn = [&](uint32_t a, uint32_t b) -> bool {
+            return a < numBB && b < numBB && ((dm[b][a / 64U] >> (a % 64U)) & 1ULL) != 0ULL;
+        };
+        std::unordered_map<uint32_t, std::vector<uint32_t>> latches;
+        for (uint32_t b : rpo) {
+            if (bbTerm[b].kind == PlannedTerm::Br && domFn(bbTerm[b].tBB, b)) latches[bbTerm[b].tBB].push_back(b);
+            else if (bbTerm[b].kind == PlannedTerm::CondBr) {
+                if (domFn(bbTerm[b].tBB, b)) latches[bbTerm[b].tBB].push_back(b);
+                if (domFn(bbTerm[b].fBB, b)) latches[bbTerm[b].fBB].push_back(b);
+            }
+        }
+
+        uint32_t pickH = UINT32_MAX;
+        std::vector<bool> pickInLoop;
+        std::vector<uint32_t> pickExits; // sorted by rpoRank
+        // Process inner-to-outer (reverse RPO)
+        for (int ri = static_cast<int>(rpo.size()) - 1; ri >= 0; --ri) {
+            uint32_t H = rpo[ri];
+            if (!latches.count(H)) continue;
+            std::vector<bool> inLoop(numBB, false);
+            inLoop[H] = true;
+            std::vector<uint32_t> lq;
+            for (uint32_t l : latches[H]) {
+                if (!inLoop[l]) { inLoop[l] = true; lq.push_back(l); }
+            }
+            for (size_t h = 0; h < lq.size(); ++h) {
+                uint32_t u = lq[h];
+                for (uint32_t p : preds[u]) {
+                    if (domFn(H, p) && !inLoop[p]) { inLoop[p] = true; lq.push_back(p); }
+                }
+            }
+            std::unordered_set<uint32_t> exitSet;
+            for (uint32_t n : rpo) {
+                if (!inLoop[n]) continue;
+                auto chk = [&](uint32_t d) {
+                    if (d < numBB && !inLoop[d]) exitSet.insert(d);
+                };
+                if (bbTerm[n].kind == PlannedTerm::Br) chk(bbTerm[n].tBB);
+                else if (bbTerm[n].kind == PlannedTerm::CondBr) { chk(bbTerm[n].tBB); chk(bbTerm[n].fBB); }
+            }
+            if (exitSet.size() < 2U) continue;
+            pickH = H;
+            pickInLoop = std::move(inLoop);
+            pickExits.assign(exitSet.begin(), exitSet.end());
+            std::sort(pickExits.begin(), pickExits.end(), [&](uint32_t a, uint32_t b) {
+                return rank[a] < rank[b];
+            });
+            break;
+        }
+        if (pickH == UINT32_MAX) break;
+
+        // Group exit edges by exit target: split the earliest exit E0 vs the rest (E1..En)
+        // using a single loop-exit dispatcher block D. Subsequent passes handle >2 exits.
+        const uint32_t e0 = pickExits[0];
+        const uint32_t e1 = pickExits[1]; // if >2, redirect E1..En to a second dispatcher D_rest
+        uint32_t falseTarget = e1;
+        std::vector<uint32_t> group0Preds;
+        std::vector<uint32_t> group1Preds;
+        std::unordered_map<uint32_t, uint32_t> origPredOfTramp;
+        std::unordered_map<uint32_t, uint32_t> origExitOfPred; // redirected srcBB -> original exit target
+
+        for (uint32_t n : rpo) {
+            if (!pickInLoop[n]) continue;
+            if (bbTerm[n].kind == PlannedTerm::Br) {
+                uint32_t d = bbTerm[n].tBB;
+                if (d < numBB && !pickInLoop[d]) {
+                    origExitOfPred[n] = d;
+                    if (d == e0) group0Preds.push_back(n);
+                    else group1Preds.push_back(n);
+                }
+            } else if (bbTerm[n].kind == PlannedTerm::CondBr) {
+                uint32_t t = bbTerm[n].tBB;
+                uint32_t f = bbTerm[n].fBB;
+                bool tOut = (t < numBB && !pickInLoop[t]);
+                bool fOut = (f < numBB && !pickInLoop[f]);
+                if (tOut && fOut) {
+                    // Both arms exit: split t arm through a tiny trampoline inside the loop
+                    // so D's PHI distinguishes t vs f cleanly.
+                    uint32_t tTr = numBB++;
+                    PlannedTerm tr; tr.kind = PlannedTerm::Br; tr.tBB = t;
+                    bbTerm.push_back(tr);
+                    pickInLoop.push_back(true);
+                    bbTerm[n].tBB = tTr;
+                    origPredOfTramp[tTr] = n;
+                    origExitOfPred[tTr] = t;
+                    if (t == e0) group0Preds.push_back(tTr);
+                    else group1Preds.push_back(tTr);
+
+                    uint32_t fTr = numBB++;
+                    PlannedTerm fr; fr.kind = PlannedTerm::Br; fr.tBB = f;
+                    bbTerm.push_back(fr);
+                    pickInLoop.push_back(true);
+                    bbTerm[n].fBB = fTr;
+                    origPredOfTramp[fTr] = n;
+                    origExitOfPred[fTr] = f;
+                    if (f == e0) group0Preds.push_back(fTr);
+                    else group1Preds.push_back(fTr);
+                } else if (tOut) {
+                    origExitOfPred[n] = t;
+                    if (t == e0) group0Preds.push_back(n);
+                    else group1Preds.push_back(n);
+                } else if (fOut) {
+                    origExitOfPred[n] = f;
+                    if (f == e0) group0Preds.push_back(n);
+                    else group1Preds.push_back(n);
+                }
+            }
+        }
+        if (group0Preds.empty() || group1Preds.empty()) break;
+
+        // Helper: if >2 exits, emit a single intermediate block restBB? No, just handle exact
+        // e0 vs e1 when size == 2; for >2 exits, route all non-e0 exits into a new restBB first.
+        uint32_t restBB = e1;
+        if (pickExits.size() > 2U) {
+            // Merge pickExits[1] and pickExits[2..] via one extra bool-gated block only on loop exit
+            // (outside loop: D -> e0 | restBB, where restBB will be fixed by an outer pass? No,
+            // create direct restChain blocks right here for e1, e2, ...).
+            std::vector<uint32_t> restExits(pickExits.begin() + 1, pickExits.end());
+            // Build binary right-leaning chain from end: chain[k] dispatches restExits[k] vs chain[k+1]
+            std::vector<uint32_t> chainBBs(restExits.size() - 1U, 0U);
+            for (size_t k = restExits.size() - 1U; k > 0; --k) {
+                uint32_t idx = static_cast<uint32_t>(k - 1U);
+                uint32_t cBB = numBB++;
+                uint32_t selVal = nextSynValId++;
+                uint32_t tDst = restExits[idx];
+                uint32_t fDst = (k == restExits.size() - 1U) ? restExits[k] : chainBBs[idx + 1U];
+                PlannedTerm ct;
+                ct.kind = PlannedTerm::CondBr;
+                ct.tBB = tDst;
+                ct.fBB = fDst;
+                ct.condId = selVal;
+                bbTerm.push_back(ct);
+                pickInLoop.push_back(false);
+                chainBBs[idx] = cBB;
+            }
+            restBB = chainBBs[0];
+            falseTarget = restBB;
+        }
+
+        const uint32_t dispBB = numBB++;
+        const uint32_t takeE0 = nextSynValId++;
+        PlannedTerm dTerm;
+        dTerm.kind   = PlannedTerm::CondBr;
+        dTerm.tBB    = e0;
+        dTerm.fBB    = falseTarget;
+        dTerm.condId = takeE0;
+        bbTerm.push_back(dTerm);
+        pickInLoop.push_back(false);
+
+        std::vector<LlvmInst> newPhis;
+        {
+            LlvmInst dPhi;
+            dPhi.opcode  = 16;
+            dPhi.typeId  = i1TypeId;
+            dPhi.valueId = takeE0;
+            dPhi.bbIdx   = dispBB;
+            for (uint32_t p : group0Preds) { dPhi.ops.push_back(synTrueValId); dPhi.ops.push_back(p); }
+            for (uint32_t p : group1Preds) { dPhi.ops.push_back(synFalseValId); dPhi.ops.push_back(p); }
+            newPhis.push_back(std::move(dPhi));
+        }
+
+        // For >2 exits, also build chain predicates and redirect group1Preds -> dispBB -> restBB
+        std::vector<uint32_t> exitChain; // chain blocks from dispBB down to each restExit
+        std::unordered_map<uint32_t, uint32_t> predForExit; // exitBB -> immediate predecessor block in chain
+        if (pickExits.size() == 2U) {
+            predForExit[e0] = dispBB;
+            predForExit[e1] = dispBB;
+        } else {
+            predForExit[e0] = dispBB;
+            // Reconstruct the chain blocks we just allocated: numBB - 1 is dispBB,
+            // numBB - 2 is chainBBs[0] (= restBB), numBB - 3 is chainBBs[1], ...
+            const size_t nRest = pickExits.size() - 1U;
+            std::vector<uint32_t> cBBs(nRest - 1U);
+            for (size_t i = 0; i < nRest - 1U; ++i) cBBs[i] = (dispBB - 1U) - static_cast<uint32_t>(i);
+            for (size_t i = 0; i < nRest - 1U; ++i) {
+                uint32_t cBB = cBBs[i];
+                uint32_t cVal = bbTerm[cBB].condId;
+                uint32_t prevBB = (i == 0U) ? dispBB : cBBs[i - 1U];
+                uint32_t wantExit = pickExits[1U + i];
+                predForExit[wantExit] = cBB;
+                if (i + 1U == nRest - 1U) predForExit[pickExits[2U + i]] = cBB;
+
+                LlvmInst cp;
+                cp.opcode = 16; cp.typeId = i1TypeId; cp.valueId = cVal; cp.bbIdx = dispBB;
+                for (uint32_t p : group0Preds) { cp.ops.push_back(synFalseValId); cp.ops.push_back(p); }
+                for (uint32_t p : group1Preds) {
+                    uint32_t oe = origExitOfPred[p];
+                    cp.ops.push_back((oe == wantExit) ? synTrueValId : synFalseValId);
+                    cp.ops.push_back(p);
+                }
+                (void)prevBB;
+                newPhis.push_back(std::move(cp));
+            }
+            // Note: cBBs are single-pred blocks so they directly use the dispBB PHI value.
+            exitChain = cBBs;
+        }
+
+        // Forward PHIs in each exit target whose incoming predecessors came from inside the loop
+        std::unordered_set<uint32_t> exitSetAll(pickExits.begin(), pickExits.end());
+        auto origPred = [&](uint32_t p) -> uint32_t {
+            return origPredOfTramp.count(p) ? origPredOfTramp[p] : p;
+        };
+        for (auto &inst : targetFn->insts) {
+            if (inst.opcode != 16 || inst.valueId == 0U || !exitSetAll.count(inst.bbIdx)) continue;
+            uint32_t ex = inst.bbIdx;
+            std::unordered_map<uint32_t, uint32_t> byPred;
+            std::vector<uint32_t> keptOps;
+            bool touched = false;
+            for (size_t i = 0; i + 1 < inst.ops.size(); i += 2) {
+                uint32_t pr = inst.ops[i + 1];
+                byPred[pr] = inst.ops[i];
+                if (pr < pickInLoop.size() && pickInLoop[pr]) {
+                    touched = true;
+                } else {
+                    keptOps.push_back(inst.ops[i]);
+                    keptOps.push_back(pr);
+                }
+            }
+            if (!touched) continue;
+            LlvmInst fwd;
+            fwd.opcode  = 16;
+            fwd.typeId  = inst.typeId;
+            fwd.valueId = nextSynValId++;
+            fwd.bbIdx   = dispBB;
+            for (uint32_t p : group0Preds) {
+                uint32_t op = origPred(p);
+                fwd.ops.push_back((origExitOfPred[p] == ex && byPred.count(op)) ? byPred[op] : 0U);
+                fwd.ops.push_back(p);
+            }
+            for (uint32_t p : group1Preds) {
+                uint32_t op = origPred(p);
+                fwd.ops.push_back((origExitOfPred[p] == ex && byPred.count(op)) ? byPred[op] : 0U);
+                fwd.ops.push_back(p);
+            }
+            keptOps.push_back(fwd.valueId);
+            keptOps.push_back(predForExit[ex]);
+            inst.ops = std::move(keptOps);
+            newPhis.push_back(std::move(fwd));
+        }
+
+        // Forward non-PHI values defined inside the loop that don't dominate all exit preds
+        // and are used outside the loop.
+        {
+            std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> defInfo;
+            for (const auto &inst : targetFn->insts) {
+                if (inst.valueId != 0U) defInfo[inst.valueId] = {inst.bbIdx, inst.typeId};
+            }
+            std::unordered_map<uint32_t, uint32_t> fwdMap;
+            auto maybeFwd = [&](uint32_t valId) -> uint32_t {
+                if (valId == 0U) return 0U;
+                auto itF = fwdMap.find(valId);
+                if (itF != fwdMap.end()) return itF->second;
+                auto itD = defInfo.find(valId);
+                if (itD == defInfo.end()) return valId;
+                uint32_t defBB = itD->second.first;
+                uint32_t defTy = itD->second.second;
+                if (defBB >= pickInLoop.size() || !pickInLoop[defBB] || defBB == pickH) return valId;
+                bool domsAll = true;
+                for (uint32_t p : group0Preds) if (!domFn(defBB, origPred(p))) { domsAll = false; break; }
+                if (domsAll) {
+                    for (uint32_t p : group1Preds) if (!domFn(defBB, origPred(p))) { domsAll = false; break; }
+                }
+                if (domsAll) return valId;
+                LlvmInst fwd;
+                fwd.opcode  = 16;
+                fwd.typeId  = defTy;
+                fwd.valueId = nextSynValId++;
+                fwd.bbIdx   = dispBB;
+                for (uint32_t p : group0Preds) {
+                    fwd.ops.push_back(domFn(defBB, origPred(p)) ? valId : 0U);
+                    fwd.ops.push_back(p);
+                }
+                for (uint32_t p : group1Preds) {
+                    fwd.ops.push_back(domFn(defBB, origPred(p)) ? valId : 0U);
+                    fwd.ops.push_back(p);
+                }
+                uint32_t newId = fwd.valueId;
+                fwdMap[valId] = newId;
+                newPhis.push_back(std::move(fwd));
+                return newId;
+            };
+            for (auto &inst : targetFn->insts) {
+                bool inL = (inst.bbIdx < pickInLoop.size() && pickInLoop[inst.bbIdx]);
+                if (inst.opcode == 16) {
+                    if (inL) continue;
+                    for (size_t i = 0; i + 1 < inst.ops.size(); i += 2) {
+                        uint32_t pr = inst.ops[i + 1];
+                        if (pr >= pickInLoop.size() || !pickInLoop[pr]) {
+                            inst.ops[i] = maybeFwd(inst.ops[i]);
+                        }
+                    }
+                } else if (!inL) {
+                    for (uint32_t &op : inst.ops) op = maybeFwd(op);
+                }
+            }
+            for (uint32_t b = 0; b < numBB; ++b) {
+                if (b < pickInLoop.size() && pickInLoop[b]) continue;
+                if (bbTerm[b].kind == PlannedTerm::CondBr && bbTerm[b].condId != 0U) {
+                    bbTerm[b].condId = maybeFwd(bbTerm[b].condId);
+                }
+            }
+        }
+        for (auto &np : newPhis) targetFn->insts.push_back(std::move(np));
+
+        // Redirect all exit edges from pickInLoop to dispBB
+        auto redir = [&](uint32_t p) {
+            uint32_t oe = origExitOfPred[p];
+            if (bbTerm[p].tBB == oe) bbTerm[p].tBB = dispBB;
+            if (bbTerm[p].kind == PlannedTerm::CondBr && bbTerm[p].fBB == oe) bbTerm[p].fBB = dispBB;
+            if (bbTerm[p].kind == PlannedTerm::CondBr && bbTerm[p].tBB == bbTerm[p].fBB) {
+                bbTerm[p].kind = PlannedTerm::Br;
+            }
+        };
+        for (uint32_t p : group0Preds) redir(p);
+        for (uint32_t p : group1Preds) redir(p);
+    }
+
     for (int gatePass = 0; gatePass < 64; ++gatePass) {
         std::vector<bool> reach(numBB, false);
         {
@@ -3204,6 +3584,206 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
         }
     }
 
+    // Normalize pure/small void-return blocks AFTER gatePass so gatePass still sees shared
+    // bypass return targets, while remaining early-return patterns like MIBox_Transpose and
+    // traceEdges_lines get dominated per-arm Ret blocks.
+    {
+        std::vector<bool> bbHasNonRet(numBB, false);
+        std::vector<bool> bbHasRetVal(numBB, false);
+        std::unordered_set<uint32_t> phiPredBBs;
+        for (const auto &inst : targetFn->insts) {
+            if (inst.opcode == 16) {
+                for (size_t i = 1; i < inst.ops.size(); i += 2) phiPredBBs.insert(inst.ops[i]);
+            }
+            if (inst.bbIdx >= numBB) continue;
+            if (inst.opcode == 10) {
+                if (!inst.ops.empty()) bbHasRetVal[inst.bbIdx] = true;
+            } else if (inst.opcode == 34 && fnProtoNames.count(inst.extra)) {
+                const std::string &cn = fnProtoNames[inst.extra];
+                const bool isNoOpMeta =
+                    cn.rfind("llvm.lifetime.", 0) == 0 ||
+                    cn.rfind("llvm.dbg.", 0) == 0 ||
+                    cn.rfind("llvm.invariant.", 0) == 0 ||
+                    cn.rfind("llvm.assume", 0) == 0;
+                if (!isNoOpMeta) bbHasNonRet[inst.bbIdx] = true;
+            } else if (inst.opcode != 11) {
+                bbHasNonRet[inst.bbIdx] = true;
+            }
+        }
+        auto isPureVoidRet = [&](uint32_t b) -> bool {
+            return b < numBB && bbTerm[b].kind == PlannedTerm::Ret &&
+                   !bbHasNonRet[b] && !bbHasRetVal[b] && !phiPredBBs.count(b);
+        };
+        for (int pass = 0; pass < 4; ++pass) {
+            bool ch = false;
+            for (uint32_t b = 0; b < numBB; ++b) {
+                if (bbTerm[b].kind == PlannedTerm::Br && !bbHasRetVal[b] &&
+                    !phiPredBBs.count(b) && isPureVoidRet(bbTerm[b].tBB)) {
+                    bbTerm[b].kind = PlannedTerm::Ret;
+                    ch = true;
+                }
+            }
+            if (!ch) break;
+        }
+        std::vector<uint32_t> retInstCount(numBB, 0U);
+        std::vector<bool> bbHasPhi(numBB, false);
+        std::unordered_map<uint32_t, uint32_t> valDefBB;
+        for (const auto &inst : targetFn->insts) {
+            if (inst.bbIdx < numBB) {
+                if (inst.opcode == 16) bbHasPhi[inst.bbIdx] = true;
+                else if (inst.opcode != 10 && inst.opcode != 11) retInstCount[inst.bbIdx]++;
+            }
+            if (inst.valueId != 0U) valDefBB[inst.valueId] = inst.bbIdx;
+        }
+        std::vector<bool> bbDefUsedOutside(numBB, false);
+        for (const auto &inst : targetFn->insts) {
+            for (uint32_t op : inst.ops) {
+                auto it = valDefBB.find(op);
+                if (it != valDefBB.end() && it->second < numBB && it->second != inst.bbIdx) {
+                    bbDefUsedOutside[it->second] = true;
+                }
+            }
+        }
+        for (uint32_t b = 0; b < numBB; ++b) {
+            if (bbTerm[b].kind == PlannedTerm::CondBr && bbTerm[b].condId != 0U) {
+                auto it = valDefBB.find(bbTerm[b].condId);
+                if (it != valDefBB.end() && it->second < numBB && it->second != b) {
+                    bbDefUsedOutside[it->second] = true;
+                }
+            }
+        }
+        // Mark any block reachable directly from inside a natural loop so cloneRetBlock never
+        // splits a single-exit loop's void-Ret merge block into two exits (fixes kNxNR* / median).
+        std::vector<bool> targetIsLoopExit(numBB, false);
+        {
+            std::vector<uint32_t> rpoTmp;
+            std::vector<uint8_t> visTmp(numBB, 0);
+            std::function<void(uint32_t)> dfsTmp = [&](uint32_t u) {
+                if (u >= numBB || visTmp[u]) return;
+                visTmp[u] = 1;
+                if (bbTerm[u].kind == PlannedTerm::Br) dfsTmp(bbTerm[u].tBB);
+                else if (bbTerm[u].kind == PlannedTerm::CondBr) { dfsTmp(bbTerm[u].fBB); dfsTmp(bbTerm[u].tBB); }
+                rpoTmp.push_back(u);
+            };
+            dfsTmp(0U);
+            std::reverse(rpoTmp.begin(), rpoTmp.end());
+            const size_t wcTmp = (numBB + 64U) / 64U;
+            std::vector<std::vector<uint32_t>> predsTmp(numBB);
+            for (uint32_t b : rpoTmp) {
+                if (bbTerm[b].kind == PlannedTerm::Br && bbTerm[b].tBB < numBB) predsTmp[bbTerm[b].tBB].push_back(b);
+                else if (bbTerm[b].kind == PlannedTerm::CondBr) {
+                    if (bbTerm[b].tBB < numBB) predsTmp[bbTerm[b].tBB].push_back(b);
+                    if (bbTerm[b].fBB < numBB && bbTerm[b].fBB != bbTerm[b].tBB) predsTmp[bbTerm[b].fBB].push_back(b);
+                }
+            }
+            std::vector<std::vector<uint64_t>> dmTmp(numBB, std::vector<uint64_t>(wcTmp, ~0ULL));
+            std::fill(dmTmp[0].begin(), dmTmp[0].end(), 0ULL);
+            dmTmp[0][0] = 1ULL;
+            for (int it = 0; it < 16; ++it) {
+                bool ch = false;
+                for (size_t ri = 1; ri < rpoTmp.size(); ++ri) {
+                    uint32_t b = rpoTmp[ri];
+                    std::vector<uint64_t> cur(wcTmp, ~0ULL);
+                    bool anyP = false;
+                    for (uint32_t p : predsTmp[b]) {
+                        if (dmTmp[p][p / 64U] == 0ULL && p != 0U) continue;
+                        anyP = true;
+                        for (size_t w = 0; w < wcTmp; ++w) cur[w] &= dmTmp[p][w];
+                    }
+                    if (!anyP) std::fill(cur.begin(), cur.end(), 0ULL);
+                    cur[b / 64U] |= (1ULL << (b % 64U));
+                    if (cur != dmTmp[b]) { dmTmp[b] = std::move(cur); ch = true; }
+                }
+                if (!ch) break;
+            }
+            auto domTmp = [&](uint32_t a, uint32_t b) {
+                return a < numBB && b < numBB && ((dmTmp[b][a / 64U] >> (a % 64U)) & 1ULL) != 0ULL;
+            };
+            std::unordered_map<uint32_t, std::vector<uint32_t>> lTmp;
+            for (uint32_t b : rpoTmp) {
+                if (bbTerm[b].kind == PlannedTerm::Br && domTmp(bbTerm[b].tBB, b)) lTmp[bbTerm[b].tBB].push_back(b);
+                else if (bbTerm[b].kind == PlannedTerm::CondBr) {
+                    if (domTmp(bbTerm[b].tBB, b)) lTmp[bbTerm[b].tBB].push_back(b);
+                    if (domTmp(bbTerm[b].fBB, b)) lTmp[bbTerm[b].fBB].push_back(b);
+                }
+            }
+            for (const auto &kv : lTmp) {
+                uint32_t H = kv.first;
+                std::vector<bool> inL(numBB, false);
+                inL[H] = true;
+                std::vector<uint32_t> q;
+                for (uint32_t l : kv.second) if (!inL[l]) { inL[l] = true; q.push_back(l); }
+                for (size_t h = 0; h < q.size(); ++h) {
+                    for (uint32_t p : predsTmp[q[h]]) if (domTmp(H, p) && !inL[p]) { inL[p] = true; q.push_back(p); }
+                }
+                for (uint32_t n : rpoTmp) {
+                    if (!inL[n]) continue;
+                    if (bbTerm[n].kind == PlannedTerm::Br && bbTerm[n].tBB < numBB && !inL[bbTerm[n].tBB])
+                        targetIsLoopExit[bbTerm[n].tBB] = true;
+                    else if (bbTerm[n].kind == PlannedTerm::CondBr) {
+                        if (bbTerm[n].tBB < numBB && !inL[bbTerm[n].tBB]) targetIsLoopExit[bbTerm[n].tBB] = true;
+                        if (bbTerm[n].fBB < numBB && !inL[bbTerm[n].fBB]) targetIsLoopExit[bbTerm[n].fBB] = true;
+                    }
+                }
+            }
+        }
+        auto isClonableVoidRet = [&](uint32_t b) -> bool {
+            if (b >= numBB || bbTerm[b].kind != PlannedTerm::Ret || bbHasRetVal[b] ||
+                bbHasPhi[b] || phiPredBBs.count(b) || bbDefUsedOutside[b] || targetIsLoopExit[b]) {
+                return false;
+            }
+            return retInstCount[b] <= 8U;
+        };
+        auto cloneRetBlock = [&](uint32_t srcBB) -> uint32_t {
+            uint32_t c = numBB++;
+            PlannedTerm rt;
+            rt.kind = PlannedTerm::Ret;
+            bbTerm.push_back(rt);
+            std::unordered_map<uint32_t, uint32_t> remap;
+            std::vector<LlvmInst> copies;
+            for (const auto &inst : targetFn->insts) {
+                if (inst.bbIdx != srcBB || inst.opcode == 11) continue;
+                LlvmInst ni = inst;
+                ni.bbIdx = c;
+                if (ni.valueId != 0U) {
+                    uint32_t nv = nextSynValId++;
+                    remap[ni.valueId] = nv;
+                    ni.valueId = nv;
+                }
+                for (uint32_t &op : ni.ops) {
+                    auto it = remap.find(op);
+                    if (it != remap.end()) op = it->second;
+                }
+                copies.push_back(std::move(ni));
+            }
+            for (auto &ci : copies) targetFn->insts.push_back(std::move(ci));
+            return c;
+        };
+        std::vector<uint32_t> pureRetInCount(numBB, 0U);
+        for (uint32_t b = 0; b < numBB; ++b) {
+            if (bbTerm[b].kind == PlannedTerm::Br && bbTerm[b].tBB < numBB) {
+                pureRetInCount[bbTerm[b].tBB]++;
+            } else if (bbTerm[b].kind == PlannedTerm::CondBr) {
+                if (bbTerm[b].tBB < numBB) pureRetInCount[bbTerm[b].tBB]++;
+                if (bbTerm[b].fBB < numBB) pureRetInCount[bbTerm[b].fBB]++;
+            }
+        }
+        const uint32_t origN = numBB;
+        for (uint32_t b = 0; b < origN; ++b) {
+            if (bbTerm[b].kind != PlannedTerm::CondBr) continue;
+            if (isClonableVoidRet(bbTerm[b].tBB) && pureRetInCount[bbTerm[b].tBB] > 1U) {
+                uint32_t orig = bbTerm[b].tBB;
+                pureRetInCount[orig]--;
+                bbTerm[b].tBB = cloneRetBlock(orig);
+            }
+            if (isClonableVoidRet(bbTerm[b].fBB) && pureRetInCount[bbTerm[b].fBB] > 1U) {
+                uint32_t orig = bbTerm[b].fBB;
+                pureRetInCount[orig]--;
+                bbTerm[b].fBB = cloneRetBlock(orig);
+            }
+        }
+    }
+
     for (const auto &inst : targetFn->insts) {
         if (inst.opcode == 16 && inst.valueId != 0U) { // PHI
             uint32_t pty = llvmTypeToSpv(inst.typeId);
@@ -3499,16 +4079,85 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
         uint32_t maxAllowedRank = (encH >= 0 && loopMergeBB.count(static_cast<uint32_t>(encH)))
                                       ? rpoRank[loopMergeBB[static_cast<uint32_t>(encH)]]
                                       : static_cast<uint32_t>(rpoOrder.size());
-        // If inside a loop and exactly one branch exits/continues loop while the other stays in loop, merge at the staying branch
+        // If inside a loop and exactly one branch exits/continues loop while the other stays in loop, merge at the staying branch.
+        // Also handle the split-loop-header guard pattern `H_body -> A | B; A -> loopExit | B` where B is the natural merge.
         if (encH >= 0) {
             uint32_t hIdx = static_cast<uint32_t>(encH);
+            uint32_t lExit = loopMergeBB.count(hIdx) ? loopMergeBB[hIdx] : virtExit;
             bool tOut = (rpoRank[tBB] >= maxAllowedRank || tBB == hIdx || enclosingLoopH[tBB] != encH);
             bool fOut = (rpoRank[fBB] >= maxAllowedRank || fBB == hIdx || enclosingLoopH[fBB] != encH);
-            if (tOut && !fOut && !mergeUsed[fBB]) {
+            auto isBreakToJoin = [&](uint32_t a, uint32_t join) -> bool {
+                if (bbTerm[a].kind != PlannedTerm::CondBr) return false;
+                uint32_t s1 = bbTerm[a].tBB, s2 = bbTerm[a].fBB;
+                bool s1Exit = (s1 == lExit || s1 == hIdx || rpoRank[s1] >= maxAllowedRank);
+                bool s2Exit = (s2 == lExit || s2 == hIdx || rpoRank[s2] >= maxAllowedRank);
+                return (s1Exit && s2 == join) || (s2Exit && s1 == join);
+            };
+            auto useStayOrTramp = [&](uint32_t stayBB, bool isTrueStay) {
+                if (!mergeUsed[stayBB]) {
+                    mergeUsed[stayBB]     = true;
+                    bbTerm[b].hasSelMerge = true;
+                    bbTerm[b].mergeLabel  = bbLabels[stayBB];
+                    return;
+                }
+                uint32_t curOuter = isTrueStay ? bbTerm[b].tLabel : bbTerm[b].fLabel;
+                uint32_t tramp    = spv.allocId();
+                labelOrigBB[tramp] = stayBB;
+                trampBlocks.push_back({tramp, stayBB, curOuter, {}});
+                if (isTrueStay) bbTerm[b].tLabel = tramp;
+                else            bbTerm[b].fLabel = tramp;
+                bbTerm[b].hasSelMerge = true;
+                bbTerm[b].mergeLabel  = tramp;
+            };
+            if (isBreakToJoin(tBB, fBB) && !mergeUsed[fBB] && dominates(b, fBB)) {
                 mergeUsed[fBB] = true; bbTerm[b].hasSelMerge = true; bbTerm[b].mergeLabel = bbLabels[fBB]; continue;
             }
-            if (fOut && !tOut && !mergeUsed[tBB]) {
+            if (isBreakToJoin(fBB, tBB) && !mergeUsed[tBB] && dominates(b, tBB)) {
                 mergeUsed[tBB] = true; bbTerm[b].hasSelMerge = true; bbTerm[b].mergeLabel = bbLabels[tBB]; continue;
+            }
+            if (tOut && !fOut && !isBreakToJoin(fBB, tBB)) {
+                useStayOrTramp(fBB, false); continue;
+            }
+            if (fOut && !tOut && !isBreakToJoin(tBB, fBB)) {
+                useStayOrTramp(tBB, true); continue;
+            }
+        }
+        // Also handle Kill early-exit selections outside loops: in SPIR-V, OpKill is a valid
+        // structured exit from inside any selection construct, so when one branch exits via
+        // OpKill (and cannot reach the other), the surviving branch is the natural merge
+        // (fixes RenderBox alpha_effect/filter_color/resolve_sample/custom_effect/uber).
+        if (encH < 0) {
+            auto isKillBlock = [&](uint32_t x) -> bool {
+                return x < numBB && bbTerm[x].kind == PlannedTerm::Kill;
+            };
+            auto useStayOrTrampTop = [&](uint32_t stayBB, bool isTrueStay) {
+                if (!mergeUsed[stayBB] && !loopLatches.count(stayBB) && dominates(b, stayBB)) {
+                    mergeUsed[stayBB]     = true;
+                    bbTerm[b].hasSelMerge = true;
+                    bbTerm[b].mergeLabel  = bbLabels[stayBB];
+                    return;
+                }
+                // Even when b does not dominate stayBB (e.g. parent already branches to stayBB),
+                // routing b's arm through a fresh trampoline gives b a dominated merge block.
+                uint32_t curOuter = isTrueStay ? bbTerm[b].tLabel : bbTerm[b].fLabel;
+                uint32_t tramp    = spv.allocId();
+                labelOrigBB[tramp] = stayBB;
+                trampBlocks.push_back({tramp, stayBB, curOuter, {}});
+                if (isTrueStay) bbTerm[b].tLabel = tramp;
+                else            bbTerm[b].fLabel = tramp;
+                bbTerm[b].hasSelMerge = true;
+                bbTerm[b].mergeLabel  = tramp;
+            };
+            auto isKillGuardToJoin = [&](uint32_t a, uint32_t join) -> bool {
+                if (a >= numBB || bbTerm[a].kind != PlannedTerm::CondBr) return false;
+                uint32_t s1 = bbTerm[a].tBB, s2 = bbTerm[a].fBB;
+                return (isKillBlock(s1) && s2 == join) || (isKillBlock(s2) && s1 == join);
+            };
+            if ((isKillBlock(tBB) || isKillGuardToJoin(tBB, fBB)) && !isKillBlock(fBB)) {
+                useStayOrTrampTop(fBB, false); continue;
+            }
+            if ((isKillBlock(fBB) || isKillGuardToJoin(fBB, tBB)) && !isKillBlock(tBB)) {
+                useStayOrTrampTop(tBB, true); continue;
             }
         }
         // Pick smallest rpoRank x > b (within enclosing loop if any) that post-dominates both tBB and fBB
@@ -5297,7 +5946,20 @@ bool translateParsedModuleToSpirv(ParsedBitcodeModule &mod,
                     uint32_t rootPtr = localGepField.count(inst.ops[0]) ? localGepField[inst.ops[0]].first : inst.ops[0];
                     uint32_t imgVar = allocaTexVar.count(rootPtr) ? allocaTexVar[rootPtr] : (texMap.empty() ? 0U : texMap.begin()->second);
                     uint32_t smpVar = samplerMap.count(inst.ops[1]) ? samplerMap[inst.ops[1]] : (allocaSmpVar.count(rootPtr) ? allocaSmpVar[rootPtr] : (samplerMap.empty() ? 0U : samplerMap.begin()->second));
-                    uint32_t coord  = getValOrZero(inst.ops[2], v2f32Ty);
+                    // Scan operands for the float2 UV coordinate (RenderBox passes extra flags structs
+                    // before the float2 coord, whereas MPS passes it directly at ops[2]).
+                    uint32_t coord = 0U;
+                    if (valToSpvType.count(inst.ops[2]) && valToSpvType[inst.ops[2]] == v2f32Ty) {
+                        coord = getValOrZero(inst.ops[2], v2f32Ty);
+                    } else {
+                        for (size_t oi = 1; oi < inst.ops.size(); ++oi) {
+                            if (valToSpvType.count(inst.ops[oi]) && valToSpvType[inst.ops[oi]] == v2f32Ty) {
+                                coord = getValOrZero(inst.ops[oi], v2f32Ty);
+                                break;
+                            }
+                        }
+                        if (!coord) coord = getNullConst(v2f32Ty);
+                    }
                     if (imgVar && smpVar) {
                         uint32_t imgId = spv.allocId();
                         uint32_t smpId = spv.allocId();

@@ -986,6 +986,23 @@ int nvp_drm_close(int fd) {
 
 void *nvp_drm_mmap(void *addr, size_t len, int prot, int flags, int fd, uint64_t offset) {
     if ((flags & MAP_ANONYMOUS) || fd < 0) {
+        if ((flags & MAP_FIXED) && addr) {
+            MappedRegion oldReg {};
+            bool hadOld = false;
+            {
+                std::lock_guard<std::mutex> lk(g_globalMu);
+                auto it = g_mappedRegions.find(reinterpret_cast<uintptr_t>(addr));
+                if (it != g_mappedRegions.end()) {
+                    oldReg = it->second;
+                    g_mappedRegions.erase(it);
+                    hadOld = true;
+                }
+            }
+            if (hadOld) {
+                IOConnectUnmapMemory64(oldReg.conn, oldReg.boHandle, mach_task_self(),
+                                       reinterpret_cast<mach_vm_address_t>(addr));
+            }
+        }
         return ::mmap(addr, len, prot, flags, fd, static_cast<off_t>(offset));
     }
 
